@@ -1,0 +1,377 @@
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from choque.settings import MODULE_DEFAULTS
+from cogs.activity_commands import ActivityPanelView
+from cogs.career_commands import CareerPanelView
+from cogs.config_ui import (
+    CHANNEL_SETTINGS,
+    ChannelBrowserView,
+    ChannelChoice,
+    ChannelSettingsView,
+    ConfigurationMenuView,
+    ModulesConfigurationView,
+    PanelsConfigurationView,
+    RanksConfigurationView,
+    RankSyncRulesModal,
+    RoleBrowserView,
+    RoleChoice,
+    RolesConfigurationView,
+    RulesModal,
+    detect_military_rank_roles,
+    paginate_items,
+    reconcile_military_rank_roles,
+    search_channel_choices,
+    search_role_choices,
+    validate_minimum_patrol_minutes,
+)
+from cogs.discipline_commands import DisciplinePanelView
+from cogs.personnel_commands import PersonnelAdminView, RankingPeriodView
+from cogs.request_commands import RequestPanelView
+from cogs.ticket_commands import (
+    OtherSubjectModal,
+    RecruitmentAdminPanelView,
+    RecruitmentPanelView,
+    TicketAdminView,
+    TicketPanelView,
+)
+from cogs.training_commands import (
+    CourseCatalogView,
+    TrainingAdminView,
+    TrainingEventView,
+    TrainingPanelView,
+)
+
+
+@pytest.mark.asyncio
+async def test_configuration_menu_is_persistent_and_has_complete_layout():
+    view = ConfigurationMenuView()
+    assert view.timeout is None
+    assert len(view.children) == 8
+    custom_ids = [item.custom_id for item in view.children]
+    assert len(custom_ids) == len(set(custom_ids))
+    assert all(custom_id and custom_id.startswith("choque:config:") for custom_id in custom_ids)
+
+
+@pytest.mark.asyncio
+async def test_configuration_submenus_fit_discord_component_limits():
+    channels = ChannelSettingsView()
+    roles = RolesConfigurationView()
+    panels = PanelsConfigurationView()
+    modules = ModulesConfigurationView(MODULE_DEFAULTS)
+    assert len(channels.children) == 23
+    assert len(CHANNEL_SETTINGS) == 23
+    assert len(roles.children) == 8
+    assert len(panels.children) == 14
+    assert len(modules.children) == 11
+    for view in (channels, roles, panels, modules):
+        assert all(0 <= (item.row or 0) <= 4 for item in view.children)
+
+
+def make_channel_choices(total: int) -> list[ChannelChoice]:
+    return [
+        ChannelChoice(
+            channel_id=1_000 + index,
+            name=f"canal-{index:02d}",
+            category_name="Categoria",
+            category_position=0,
+            channel_position=index,
+        )
+        for index in range(total)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_channel_browser_pages_include_all_channels_and_stay_under_discord_limit():
+    choices = make_channel_choices(63)
+    assert [len(paginate_items(choices, page)[0]) for page in range(3)] == [25, 25, 13]
+
+    first_page = ChannelBrowserView(
+        action="SETTING",
+        action_key="audit_channel_id",
+        label="Canal de auditoria",
+        choices=choices,
+        selected_id=None,
+    )
+    last_page = first_page.clone(page=2)
+    first_select = next(item for item in first_page.children if hasattr(item, "options"))
+    last_select = next(item for item in last_page.children if hasattr(item, "options"))
+    assert len(first_select.options) == 25
+    assert len(last_select.options) == 13
+    assert first_page.page_count == 3
+
+
+@pytest.mark.asyncio
+async def test_role_browser_pages_include_all_roles_and_stay_under_discord_limit():
+    choices = [RoleChoice(2_000 + index, f"cargo-{index:02d}", index, False) for index in range(91)]
+    assert [len(paginate_items(choices, page)[0]) for page in range(4)] == [25, 25, 25, 16]
+
+    first_page = RoleBrowserView(
+        action="SETTING",
+        action_key="member_role_id",
+        label="Cargo de membro",
+        choices=choices,
+        selected_id=None,
+    )
+    last_page = first_page.clone(page=3)
+    first_select = next(item for item in first_page.children if hasattr(item, "options"))
+    last_select = next(item for item in last_page.children if hasattr(item, "options"))
+    assert len(first_select.options) == 25
+    assert len(last_select.options) == 16
+    assert first_page.page_count == 4
+
+
+def test_channel_and_role_search_accept_partial_names_categories_and_ids():
+    channels = make_channel_choices(3) + [ChannelChoice(9999, "logs-bot", "Administracao", 1, 0)]
+    roles = [RoleChoice(8888, "Comando Geral", 10, False)]
+    assert [item.channel_id for item in search_channel_choices(channels, "logs")] == [9999]
+    assert [item.channel_id for item in search_channel_choices(channels, "administracao")] == [9999]
+    assert [item.channel_id for item in search_channel_choices(channels, "1001")] == [1001]
+    assert [item.role_id for item in search_role_choices(roles, "comando")] == [8888]
+    assert [item.role_id for item in search_role_choices(roles, "8888")] == [8888]
+
+
+def test_military_rank_detection_ignores_decorative_and_managed_roles():
+    roles = [
+        RoleChoice(index, name, index, False)
+        for index, name in enumerate(
+            (
+                "RECRUTA",
+                "SOLDADO",
+                "CABO",
+                "PRAÇAS",
+                "PRAÇAS GRADUADOS",
+                "3º SARGENTO",
+                "2º SARGENTO",
+                "1º SARGENTO",
+                "SUB TENENTE",
+                "ᴏғɪᴄɪᴀɪs",
+                "CADETE",
+                "ASPIRANTE",
+                "2º TENENTE",
+                "1º TENENTE",
+                "CAPITÃO",
+                "MAJOR",
+                "TENENTE-CORONEL",
+                "CORONEL",
+                "Xenon",
+                "ALTO COMANDO★",
+                "SUB COMANDANTE",
+                "COMANDANTE",
+                "COMANDANTE GERAL",
+            ),
+            start=1,
+        )
+    ]
+    roles.extend(
+        [
+            RoleChoice(90, "═══ PATENTES ═══", 90, False),
+            RoleChoice(91, "Soldado", 91, True),
+        ]
+    )
+    detected = detect_military_rank_roles(roles)
+    assert [(item.name, prefix) for item, prefix in detected] == [
+        ("RECRUTA", "[REC]"),
+        ("SOLDADO", "[SD]"),
+        ("CABO", "[CB]"),
+        ("PRAÇAS", "[PRC]"),
+        ("PRAÇAS GRADUADOS", "[PGR]"),
+        ("3º SARGENTO", "[3SGT]"),
+        ("2º SARGENTO", "[2SGT]"),
+        ("1º SARGENTO", "[1SGT]"),
+        ("SUB TENENTE", "[ST]"),
+        ("ᴏғɪᴄɪᴀɪs", "[OF]"),
+        ("CADETE", "[CAD]"),
+        ("ASPIRANTE", "[ASP]"),
+        ("2º TENENTE", "[2TEN]"),
+        ("1º TENENTE", "[1TEN]"),
+        ("CAPITÃO", "[CAP]"),
+        ("MAJOR", "[MAJ]"),
+        ("TENENTE-CORONEL", "[TC]"),
+        ("CORONEL", "[CEL]"),
+        ("SUB COMANDANTE", "[SCMD]"),
+        ("COMANDANTE", "[CMD]"),
+        ("COMANDANTE GERAL", "[CMDG]"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rank_reconciliation_rebuilds_real_order_and_preserves_ignored_rows(
+    service_bundle,
+):
+    database = service_bundle["database"]
+    choices = [
+        RoleChoice(index, name, index, False)
+        for index, name in enumerate(
+            (
+                "RECRUTA",
+                "SOLDADO",
+                "CABO",
+                "PRAÇAS",
+                "PRAÇAS GRADUADOS",
+                "3º SARGENTO",
+                "2º SARGENTO",
+                "1º SARGENTO",
+                "SUB TENENTE",
+                "ᴏғɪᴄɪᴀɪs",
+                "CADETE",
+                "ASPIRANTE",
+                "2º TENENTE",
+                "1º TENENTE",
+                "CAPITÃO",
+                "MAJOR",
+                "TENENTE-CORONEL",
+                "CORONEL",
+                "Xenon",
+                "ALTO COMANDO★",
+                "SUB COMANDANTE",
+                "COMANDANTE",
+                "COMANDANTE GERAL",
+            ),
+            start=1,
+        )
+    ]
+    old_role_ids = (1, 2, 3, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18)
+    for level, role_id in enumerate(old_role_ids, start=1):
+        role = next(choice for choice in choices if choice.role_id == role_id)
+        await database.execute(
+            """
+            INSERT INTO ranks(
+                guild_id, name, prefix, level, discord_role_id, rbac_profile, created_at
+            ) VALUES (?, ?, '', ?, ?, 'MEMBRO', 1)
+            """,
+            (123, role.name, level, role.role_id),
+        )
+    await database.execute(
+        """
+        INSERT INTO ranks(
+            guild_id, name, prefix, level, discord_role_id, rbac_profile, created_at
+        ) VALUES (123, 'ALTO COMANDO★', '', 16, 20, 'MEMBRO', 1)
+        """
+    )
+
+    created, updated, detected = await reconcile_military_rank_roles(
+        database,
+        service_bundle["audit"],
+        guild_id=123,
+        choices=choices,
+        actor_id=456,
+    )
+
+    active = await database.fetchall(
+        "SELECT level, name FROM ranks WHERE guild_id=123 AND active=1 ORDER BY level"
+    )
+    assert created == 6
+    assert updated == 15
+    assert len(detected) == 21
+    assert [row["level"] for row in active] == list(range(1, 22))
+    assert [row["name"] for row in active] == [
+        choice.name for choice in choices if choice.name not in {"Xenon", "ALTO COMANDO★"}
+    ]
+    ignored = await database.fetchone(
+        "SELECT active, level FROM ranks WHERE guild_id=123 AND discord_role_id=20"
+    )
+    assert ignored["active"] == 0
+    assert ignored["level"] == 22
+    audit = await database.fetchone(
+        "SELECT after_json FROM audit_logs WHERE action='RANKS_IMPORTED_FROM_DISCORD'"
+    )
+    payload = json.loads(audit["after_json"])
+    assert payload["ignored_role_ids"] == [19, 20]
+    assert payload["deactivated"] == 1
+
+
+@pytest.mark.asyncio
+async def test_rules_modal_is_prefilled_from_current_settings():
+    modal = RulesModal(
+        grace=60,
+        minimum_patrol=15,
+        goal=360,
+        timezone_name="America/Sao_Paulo",
+    )
+    assert modal.grace.default == "60"
+    assert modal.minimum_patrol.default == "15"
+    assert modal.goal.default == "360"
+    assert modal.timezone_name.default == "America/Sao_Paulo"
+
+
+def test_minimum_patrol_rule_accepts_only_safe_range() -> None:
+    assert validate_minimum_patrol_minutes("5") == 5
+    assert validate_minimum_patrol_minutes("120") == 120
+    for invalid in ("0", "4", "121", "-1", "quinze"):
+        with pytest.raises(Exception, match="5 e 120"):
+            validate_minimum_patrol_minutes(invalid)
+
+
+@pytest.mark.asyncio
+async def test_rank_sync_rules_are_available_without_commands() -> None:
+    view = RanksConfigurationView()
+    modal = RankSyncRulesModal(
+        enforce_nickname=True,
+        auto_remove=False,
+        missing_policy="KEEP_LAST",
+    )
+    assert {item.label for item in view.children} >= {"Sincronização"}
+    assert modal.enforce_nickname.default == "sim"
+    assert modal.auto_remove.default == "não"
+    assert modal.missing_policy.default == "KEEP_LAST"
+
+
+@pytest.mark.asyncio
+async def test_phase_four_and_five_panels_are_persistent_and_have_stable_custom_ids():
+    persistent_views = [
+        PersonnelAdminView(),
+        ActivityPanelView(),
+        RequestPanelView(),
+        CareerPanelView(),
+        DisciplinePanelView(),
+        RankingPeriodView(persistent=True),
+        TrainingPanelView(),
+        CourseCatalogView(),
+        TrainingEventView(42),
+        RecruitmentPanelView(),
+        TicketPanelView(),
+        RecruitmentAdminPanelView(),
+    ]
+    assert [len(view.children) for view in persistent_views] == [
+        12,
+        3,
+        8,
+        3,
+        2,
+        4,
+        4,
+        9,
+        3,
+        3,
+        5,
+        3,
+    ]
+    for view in persistent_views:
+        assert view.timeout is None
+        custom_ids = [item.custom_id for item in view.children]
+        assert all(custom_ids)
+        assert len(custom_ids) == len(set(custom_ids))
+        assert all(custom_id.startswith("choque:") for custom_id in custom_ids)
+    admin = TrainingAdminView()
+    assert admin.timeout == 300
+    assert len(admin.children) == 4
+
+    ticket_panel = TicketPanelView()
+    assert "choque:ticket:other:v1" in {item.custom_id for item in ticket_panel.children}
+
+
+@pytest.mark.asyncio
+async def test_other_subject_ticket_has_modal_public_button_and_admin_queue():
+    panel = TicketPanelView()
+    admin = TicketAdminView()
+    modal = OtherSubjectModal()
+
+    assert {item.label for item in panel.children} >= {"Outro assunto"}
+    assert {item.label for item in admin.children} >= {"Outros assuntos", "Todos"}
+    assert modal.title == "Outro assunto"
+    assert len(modal.children) == 3
+    assert [item.required for item in modal.children] == [True, True, False]

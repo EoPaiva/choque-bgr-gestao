@@ -1,0 +1,1092 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from collections.abc import Mapping
+from typing import Any
+
+import aiosqlite
+
+from .audit import AuditService
+from .database import Database
+from .errors import ConflictError, NotFoundError, ValidationError
+from .settings import SettingsService
+from .time_utils import utc_now_ms
+
+REGISTRATION_STATUSES = frozenset(
+    {"UNREGISTERED", "PENDING", "REGISTERED", "REQUIRES_REVIEW", "BLOCKED"}
+)
+ACCESS_TIERS = frozenset({"REGISTERED_VISITOR", "CANDIDATE", "RECRUIT", "MEMBER"})
+ACCESS_CLASSES = frozenset({"ONBOARDING_VISIBLE", "MEMBER_ONLY", "STAFF_ONLY", "PUBLIC"})
+REGISTRATION_EVENTS = frozenset(
+    {
+        "REGISTRATION_STARTED",
+        "REGISTRATION_COMPLETED",
+        "REGISTRATION_REVIEW_REQUIRED",
+        "REGISTRATION_APPROVED",
+        "REGISTRATION_REJECTED",
+        "REGISTRATION_IDENTITY_LINKED",
+        "REGISTRATION_ACCESS_GRANTED",
+        "REGISTRATION_ACCESS_REVOKED",
+        "REGISTRATION_RECONCILED",
+        "REGISTRATION_SYNC_FAILED",
+    }
+)
+GATE_SETTING_KEYS = frozenset(
+    {
+        "registration_gate_enabled",
+        "unregistered_role_id",
+        "candidate_role_id",
+        "member_role_id",
+        "registration_onboarding_category_id",
+        "registration_panel_channel_id",
+        "registration_support_channel_id",
+        "registration_onboarding_channel_ids",
+        "registration_bypass_role_ids",
+        "registration_bypass_user_ids",
+        "registration_dm_enabled",
+    }
+)
+_BGR_ID_PATTERN = re.compile(r"^[A-Za-z0-9._-]{1,32}$")
+
+
+class RegistrationGateService:
+    """Fonte de verdade transacional da Portaria Digital.
+
+    O serviço não altera o Discord diretamente. Ele persiste a decisão e deixa
+    a sincronização de cargos/nickname para o adapter Discord ou para a outbox.
+    """
+
+    def __init__(
+        self,
+        database: Database,
+        settings: SettingsService,
+        audit: AuditService,
+    ) -> None:
+        self.database = database
+        self.settings = settings
+        self.audit = audit
+
+    async def status(self, guild_id: int, discord_id: int):
+        return await self.database.fetchone(
+            """
+            SELECT r.*, m.status AS member_status, m.rank_id, rk.name AS rank_name,
+                   a.status AS recruitment_status
+            FROM registration_gate_records r
+            LEFT JOIN members m ON m.id=r.member_id
+            LEFT JOIN ranks rk ON rk.id=m.rank_id
+            LEFT JOIN recruitment_applications a ON a.id=r.recruitment_application_id
+            WHERE r.guild_id=? AND r.discord_id=?
+            """,
+            (guild_id, discord_id),
+        )
+
+    async def get(self, registration_id: int):
+        return await self.database.fetchone(
+            "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
+        )
+
+    async def _member_by_discord(
+        self, connection: aiosqlite.Connection, guild_id: int, discord_id: int
+    ):
+        cursor = await connection.execute(
+            """
+            SELECT m.*, r.name AS rank_name, r.level AS rank_level
+            FROM members m LEFT JOIN ranks r ON r.id=m.rank_id
+            WHERE m.guild_id=? AND m.discord_id=?
+            """,
+            (guild_id, discord_id),
+        )
+        return await cursor.fetchone()
+
+    async def _member_by_bgr(
+        self, connection: aiosqlite.Connection, guild_id: int, bgr_id: str
+    ):
+        cursor = await connection.execute(
+            """
+            SELECT m.*, r.name AS rank_name, r.level AS rank_level
+            FROM members m LEFT JOIN ranks r ON r.id=m.rank_id
+            WHERE m.guild_id=? AND lower(trim(m.character_id))=lower(trim(?))
+            """,
+            (guild_id, bgr_id),
+        )
+        return await cursor.fetchone()
+
+    async def _recruitment_by_discord(
+        self, connection: aiosqlite.Connection, guild_id: int, discord_id: int
+    ):
+        cursor = await connection.execute(
+            """
+            SELECT * FROM recruitment_applications
+            WHERE guild_id=? AND discord_id=?
+              AND status IN (
+                'SUBMITTED','UNDER_REVIEW','INTERVIEW_PENDING','INTERVIEW_SCHEDULED',
+                'INTERVIEW_COMPLETED','FINAL_REVIEW','APPROVED'
+              )
+            ORDER BY CASE status WHEN 'APPROVED' THEN 0 ELSE 1 END, updated_at DESC, id DESC
+            LIMIT 1
+            """,
+            (guild_id, discord_id),
+        )
+        return await cursor.fetchone()
+
+    @staticmethod
+    def _normalize_identity(mta_nick: str, bgr_id: str) -> tuple[str, str]:
+        nick = " ".join(mta_nick.split()).strip()
+        normalized_id = bgr_id.strip()
+        if len(nick) < 2 or len(nick) > 32:
+            raise ValidationError("O nick BGR deve possuir entre 2 e 32 caracteres.")
+        if not _BGR_ID_PATTERN.fullmatch(normalized_id):
+            raise ValidationError(
+                "O ID BGR deve possuir até 32 caracteres: letras, números, ponto, hífen ou _."
+            )
+        return nick, normalized_id
+
+    async def _event(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        guild_id: int,
+        registration_id: int,
+        event_type: str,
+        actor_id: int | None,
+        source: str,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> None:
+        if event_type not in REGISTRATION_EVENTS:
+            raise ValueError(f"Evento de portaria desconhecido: {event_type}")
+        await connection.execute(
+            """
+            INSERT INTO registration_gate_events(
+                guild_id, registration_id, event_type, actor_id, source,
+                metadata_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                guild_id,
+                registration_id,
+                event_type,
+                actor_id,
+                source,
+                json.dumps(dict(metadata or {}), ensure_ascii=False, sort_keys=True),
+                utc_now_ms(),
+            ),
+        )
+
+    async def _upsert(
+        self,
+        connection: aiosqlite.Connection,
+        *,
+        guild_id: int,
+        discord_id: int,
+        status: str,
+        access_tier: str,
+        source: str,
+        mta_nick: str | None = None,
+        bgr_id: str | None = None,
+        member_id: int | None = None,
+        recruitment_application_id: int | None = None,
+        conflict_code: str | None = None,
+        conflict_member_id: int | None = None,
+        sync_status: str = "NOT_REQUIRED",
+        sync_error: str | None = None,
+        idempotency_key: str | None = None,
+        reviewed_by: int | None = None,
+        review_reason: str | None = None,
+    ):
+        if status not in REGISTRATION_STATUSES or access_tier not in ACCESS_TIERS:
+            raise ValueError("Estado inválido para a Portaria Digital.")
+        now = utc_now_ms()
+        submitted_at = now if status in {"PENDING", "REQUIRES_REVIEW", "REGISTERED"} else None
+        completed_at = now if status == "REGISTERED" else None
+        reviewed_at = now if reviewed_by else None
+        await connection.execute(
+            """
+            INSERT INTO registration_gate_records(
+                guild_id, discord_id, status, access_tier, mta_nick, bgr_id,
+                member_id, recruitment_application_id, source, conflict_code,
+                conflict_member_id, sync_status, sync_error, idempotency_key,
+                submitted_at, completed_at, reviewed_at, reviewed_by, review_reason,
+                last_attempt_at, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, discord_id) DO UPDATE SET
+                status=excluded.status,
+                access_tier=excluded.access_tier,
+                mta_nick=COALESCE(excluded.mta_nick, registration_gate_records.mta_nick),
+                bgr_id=COALESCE(excluded.bgr_id, registration_gate_records.bgr_id),
+                member_id=excluded.member_id,
+                recruitment_application_id=excluded.recruitment_application_id,
+                source=excluded.source,
+                conflict_code=excluded.conflict_code,
+                conflict_member_id=excluded.conflict_member_id,
+                sync_status=excluded.sync_status,
+                sync_error=excluded.sync_error,
+                idempotency_key=COALESCE(registration_gate_records.idempotency_key,
+                                         excluded.idempotency_key),
+                submitted_at=COALESCE(registration_gate_records.submitted_at,
+                                      excluded.submitted_at),
+                completed_at=excluded.completed_at,
+                reviewed_at=excluded.reviewed_at,
+                reviewed_by=excluded.reviewed_by,
+                review_reason=excluded.review_reason,
+                last_attempt_at=excluded.last_attempt_at,
+                version=registration_gate_records.version+1,
+                updated_at=excluded.updated_at
+            """,
+            (
+                guild_id,
+                discord_id,
+                status,
+                access_tier,
+                mta_nick,
+                bgr_id,
+                member_id,
+                recruitment_application_id,
+                source,
+                conflict_code,
+                conflict_member_id,
+                sync_status,
+                sync_error,
+                idempotency_key,
+                submitted_at,
+                completed_at,
+                reviewed_at,
+                reviewed_by,
+                review_reason,
+                now,
+                now,
+                now,
+            ),
+        )
+        cursor = await connection.execute(
+            "SELECT * FROM registration_gate_records WHERE guild_id=? AND discord_id=?",
+            (guild_id, discord_id),
+        )
+        return await cursor.fetchone()
+
+    async def registration_intent(self, guild_id: int, discord_id: int) -> dict[str, Any]:
+        async with self.database.transaction() as connection:
+            member = await self._member_by_discord(connection, guild_id, discord_id)
+            recruitment = await self._recruitment_by_discord(connection, guild_id, discord_id)
+            current_cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE guild_id=? AND discord_id=?",
+                (guild_id, discord_id),
+            )
+            current = await current_cursor.fetchone()
+        if member:
+            if member["status"] == "ACTIVE":
+                if not member["character_id"]:
+                    return {"mode": "FORM", "kind": "MEMBER_IDENTITY_COMPLETION", "current": current}
+                return {"mode": "CONFIRM_EXISTING", "kind": "MEMBER", "current": current}
+            return {"mode": "BLOCKED", "kind": "FORMER_MEMBER", "current": current}
+        if recruitment:
+            return {"mode": "CONFIRM_EXISTING", "kind": "CANDIDATE", "current": current}
+        if current and current["status"] in {"PENDING", "REQUIRES_REVIEW", "REGISTERED"}:
+            return {"mode": "STATUS", "kind": str(current["status"]), "current": current}
+        return {"mode": "FORM", "kind": "VISITOR", "current": current}
+
+    async def submit(
+        self,
+        guild_id: int,
+        discord_id: int,
+        *,
+        mta_nick: str,
+        bgr_id: str,
+        idempotency_key: str | None = None,
+    ):
+        nick, normalized_id = self._normalize_identity(mta_nick, bgr_id)
+        if await self.settings.get(guild_id, "security_lockdown", False):
+            raise ValidationError("A Portaria está temporariamente bloqueada pelo modo de segurança.")
+        if not await self.settings.get(guild_id, "registration_gate_enabled", False):
+            raise ValidationError("A Portaria Digital ainda não foi ativada pela Administração.")
+        key = idempotency_key or f"self:{guild_id}:{discord_id}:{normalized_id.lower()}"
+        now = utc_now_ms()
+        async with self.database.transaction() as connection:
+            attempts_cursor = await connection.execute(
+                """
+                SELECT COUNT(*) AS total FROM registration_gate_events e
+                JOIN registration_gate_records r ON r.id=e.registration_id
+                WHERE r.guild_id=? AND r.discord_id=? AND e.event_type='REGISTRATION_STARTED'
+                  AND e.created_at>=?
+                """,
+                (guild_id, discord_id, now - 10 * 60 * 1000),
+            )
+            if int((await attempts_cursor.fetchone())["total"]) >= 5:
+                raise ValidationError("Muitas tentativas. Aguarde alguns minutos e tente novamente.")
+
+            existing_key_cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE guild_id=? AND idempotency_key=?",
+                (guild_id, key),
+            )
+            existing_key = await existing_key_cursor.fetchone()
+            if existing_key and int(existing_key["discord_id"]) == discord_id:
+                return existing_key
+
+            member = await self._member_by_discord(connection, guild_id, discord_id)
+            conflicting_member = await self._member_by_bgr(connection, guild_id, normalized_id)
+            recruitment = await self._recruitment_by_discord(connection, guild_id, discord_id)
+
+            status = "PENDING"
+            tier = "REGISTERED_VISITOR"
+            member_id = None
+            recruitment_id = None
+            conflict_code = None
+            conflict_member_id = None
+            sync_status = "NOT_REQUIRED"
+            event_type = "REGISTRATION_STARTED"
+
+            if member:
+                member_id = int(member["id"])
+                if member["status"] == "ACTIVE":
+                    if conflicting_member and int(conflicting_member["id"]) != member_id:
+                        status = "REQUIRES_REVIEW"
+                        conflict_code = "BGR_ID_ALREADY_LINKED"
+                        conflict_member_id = int(conflicting_member["id"])
+                        event_type = "REGISTRATION_REVIEW_REQUIRED"
+                    elif (
+                        member["character_id"]
+                        and str(member["character_id"]).strip().lower() != normalized_id.lower()
+                    ):
+                        status = "REQUIRES_REVIEW"
+                        conflict_code = "DISCORD_IDENTITY_MISMATCH"
+                        conflict_member_id = member_id
+                        event_type = "REGISTRATION_REVIEW_REQUIRED"
+                    else:
+                        await connection.execute(
+                            """
+                            UPDATE members SET mta_nick=?,
+                                character_id=COALESCE(character_id, ?), updated_at=?
+                            WHERE id=?
+                            """,
+                            (nick, normalized_id, now, member_id),
+                        )
+                        status = "REGISTERED"
+                        tier = self._tier_for_member(member)
+                        sync_status = "PENDING"
+                        event_type = "REGISTRATION_COMPLETED"
+                else:
+                    status = "BLOCKED"
+                    conflict_code = "FORMER_OR_INACTIVE_MEMBER"
+                    event_type = "REGISTRATION_REVIEW_REQUIRED"
+            elif conflicting_member:
+                status = "REQUIRES_REVIEW"
+                conflict_code = "BGR_ID_ALREADY_LINKED"
+                conflict_member_id = int(conflicting_member["id"])
+                event_type = "REGISTRATION_REVIEW_REQUIRED"
+            elif recruitment:
+                recruitment_id = int(recruitment["id"])
+                expected_id = str(recruitment["bgr_id"] or "").strip()
+                expected_nick = str(recruitment["candidate_nick"] or "").strip()
+                if expected_id.lower() != normalized_id.lower():
+                    status = "REQUIRES_REVIEW"
+                    tier = "CANDIDATE"
+                    conflict_code = "RECRUITMENT_IDENTITY_MISMATCH"
+                    event_type = "REGISTRATION_REVIEW_REQUIRED"
+                else:
+                    status = "REGISTERED"
+                    tier = "RECRUIT" if recruitment["status"] == "APPROVED" else "CANDIDATE"
+                    nick = expected_nick or nick
+                    sync_status = "PENDING"
+                    event_type = "REGISTRATION_COMPLETED"
+
+            record = await self._upsert(
+                connection,
+                guild_id=guild_id,
+                discord_id=discord_id,
+                status=status,
+                access_tier=tier,
+                source="SELF_REGISTRATION",
+                mta_nick=nick,
+                bgr_id=normalized_id,
+                member_id=member_id,
+                recruitment_application_id=recruitment_id,
+                conflict_code=conflict_code,
+                conflict_member_id=conflict_member_id,
+                sync_status=sync_status,
+                idempotency_key=key,
+            )
+            await self._event(
+                connection,
+                guild_id=guild_id,
+                registration_id=int(record["id"]),
+                event_type=event_type,
+                actor_id=discord_id,
+                source="SELF_REGISTRATION",
+                metadata={"status": status, "access_tier": tier, "conflict_code": conflict_code},
+            )
+            await self.audit.record(
+                guild_id,
+                event_type,
+                actor_id=discord_id,
+                target_id=discord_id,
+                after={"registration_id": int(record["id"]), "status": status, "tier": tier},
+                connection=connection,
+                deliver_immediately=False,
+            )
+        return await self.status(guild_id, discord_id)
+
+    @staticmethod
+    def _tier_for_member(member: Mapping[str, Any]) -> str:
+        rank_name = str(member["rank_name"] or "").upper()
+        return "RECRUIT" if "RECRUTA" in rank_name else "MEMBER"
+
+    async def reconcile_identity(
+        self,
+        guild_id: int,
+        discord_id: int,
+        *,
+        source: str = "SYSTEM_RECONCILIATION",
+        actor_id: int | None = None,
+    ):
+        if source not in {"SYSTEM_RECONCILIATION", "REJOIN"}:
+            raise ValueError("Origem de reconciliação inválida.")
+        async with self.database.transaction() as connection:
+            member = await self._member_by_discord(connection, guild_id, discord_id)
+            recruitment = await self._recruitment_by_discord(connection, guild_id, discord_id)
+            if member and member["status"] == "ACTIVE":
+                status = "REGISTERED"
+                tier = self._tier_for_member(member)
+                sync_status = "PENDING"
+                member_id = int(member["id"])
+                recruitment_id = None
+                nick = str(member["mta_nick"])
+                bgr_id = str(member["character_id"] or "") or None
+                conflict = None
+            elif member:
+                status = "BLOCKED"
+                tier = "REGISTERED_VISITOR"
+                sync_status = "PENDING"
+                member_id = int(member["id"])
+                recruitment_id = None
+                nick = str(member["mta_nick"])
+                bgr_id = str(member["character_id"] or "") or None
+                conflict = "FORMER_OR_INACTIVE_MEMBER"
+            elif recruitment:
+                status = "REGISTERED"
+                tier = "RECRUIT" if recruitment["status"] == "APPROVED" else "CANDIDATE"
+                sync_status = "PENDING"
+                member_id = None
+                recruitment_id = int(recruitment["id"])
+                nick = str(recruitment["candidate_nick"])
+                bgr_id = str(recruitment["bgr_id"])
+                conflict = None
+            else:
+                status = "UNREGISTERED"
+                tier = "REGISTERED_VISITOR"
+                sync_status = "PENDING"
+                member_id = None
+                recruitment_id = None
+                nick = None
+                bgr_id = None
+                conflict = None
+            record = await self._upsert(
+                connection,
+                guild_id=guild_id,
+                discord_id=discord_id,
+                status=status,
+                access_tier=tier,
+                source=source,
+                mta_nick=nick,
+                bgr_id=bgr_id,
+                member_id=member_id,
+                recruitment_application_id=recruitment_id,
+                conflict_code=conflict,
+                sync_status=sync_status,
+            )
+            await self._event(
+                connection,
+                guild_id=guild_id,
+                registration_id=int(record["id"]),
+                event_type="REGISTRATION_RECONCILED",
+                actor_id=actor_id,
+                source=source,
+                metadata={"status": status, "access_tier": tier},
+            )
+            await self.audit.record(
+                guild_id,
+                "REGISTRATION_RECONCILED",
+                actor_id=actor_id,
+                target_id=discord_id,
+                after={"registration_id": int(record["id"]), "status": status, "tier": tier},
+                connection=connection,
+                deliver_immediately=False,
+            )
+        return await self.status(guild_id, discord_id)
+
+    async def approve_new_member(
+        self,
+        registration_id: int,
+        *,
+        reviewer_id: int,
+        reason: str,
+        discord_nick: str,
+    ):
+        if not reason.strip():
+            raise ValidationError("Informe o motivo da aprovação.")
+        now = utc_now_ms()
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
+            )
+            record = await cursor.fetchone()
+            if not record:
+                raise NotFoundError("Cadastro não encontrado.")
+            if record["status"] not in {"PENDING", "REQUIRES_REVIEW"}:
+                raise ConflictError("Este cadastro não está disponível para aprovação.")
+            if record["conflict_member_id"]:
+                raise ConflictError("Use o vínculo ao perfil existente para resolver este conflito.")
+            rank_cursor = await connection.execute(
+                "SELECT id, name FROM ranks WHERE guild_id=? AND active=1 ORDER BY level LIMIT 1",
+                (record["guild_id"],),
+            )
+            rank = await rank_cursor.fetchone()
+            try:
+                member_cursor = await connection.execute(
+                    """
+                    INSERT INTO members(
+                        guild_id, discord_id, discord_nick, mta_nick, character_id,
+                        rank_id, status, joined_at, last_activity_at, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?)
+                    """,
+                    (
+                        record["guild_id"],
+                        record["discord_id"],
+                        discord_nick,
+                        record["mta_nick"],
+                        record["bgr_id"],
+                        rank["id"] if rank else None,
+                        now,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
+            except aiosqlite.IntegrityError as exc:
+                raise ConflictError("Discord ou ID BGR já está vinculado a outro membro.") from exc
+            member_id = int(member_cursor.lastrowid)
+            await connection.execute(
+                """
+                UPDATE registration_gate_records
+                SET status='REGISTERED', access_tier=?, member_id=?, conflict_code=NULL,
+                    conflict_member_id=NULL, sync_status='PENDING', sync_error=NULL,
+                    completed_at=?, reviewed_at=?, reviewed_by=?, review_reason=?,
+                    version=version+1, updated_at=?
+                WHERE id=? AND status IN ('PENDING','REQUIRES_REVIEW')
+                """,
+                (
+                    "RECRUIT" if rank and "RECRUTA" in str(rank["name"]).upper() else "MEMBER",
+                    member_id,
+                    now,
+                    now,
+                    reviewer_id,
+                    reason.strip(),
+                    now,
+                    registration_id,
+                ),
+            )
+            await self._create_onboarding_checklist(connection, int(record["guild_id"]), member_id)
+            await self._enqueue_member_sync(
+                connection,
+                int(record["guild_id"]),
+                int(record["discord_id"]),
+                reviewer_id,
+            )
+            for event in ("REGISTRATION_APPROVED", "REGISTRATION_COMPLETED"):
+                await self._event(
+                    connection,
+                    guild_id=int(record["guild_id"]),
+                    registration_id=registration_id,
+                    event_type=event,
+                    actor_id=reviewer_id,
+                    source="ADMIN_APPROVAL",
+                    metadata={"member_id": member_id},
+                )
+            await self.audit.record(
+                int(record["guild_id"]),
+                "REGISTRATION_APPROVED",
+                actor_id=reviewer_id,
+                target_id=int(record["discord_id"]),
+                after={"registration_id": registration_id, "member_id": member_id},
+                reason=reason,
+                connection=connection,
+            )
+        return await self.get(registration_id)
+
+    async def link_existing_member(
+        self,
+        registration_id: int,
+        *,
+        member_id: int,
+        reviewer_id: int,
+        reason: str,
+    ):
+        if not reason.strip():
+            raise ValidationError("Informe o motivo do vínculo.")
+        now = utc_now_ms()
+        async with self.database.transaction() as connection:
+            record_cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
+            )
+            record = await record_cursor.fetchone()
+            member_cursor = await connection.execute(
+                """
+                SELECT m.*, r.name AS rank_name, r.level AS rank_level
+                FROM members m LEFT JOIN ranks r ON r.id=m.rank_id WHERE m.id=?
+                """,
+                (member_id,),
+            )
+            member = await member_cursor.fetchone()
+            if not record or not member or int(record["guild_id"]) != int(member["guild_id"]):
+                raise NotFoundError("Cadastro ou perfil existente não encontrado.")
+            if record["status"] not in {"PENDING", "REQUIRES_REVIEW", "BLOCKED"}:
+                raise ConflictError("Este cadastro não pode mais ser vinculado.")
+            occupied_cursor = await connection.execute(
+                "SELECT id FROM members WHERE guild_id=? AND discord_id=? AND id<>?",
+                (record["guild_id"], record["discord_id"], member_id),
+            )
+            if await occupied_cursor.fetchone():
+                raise ConflictError("Este Discord já está associado a outro perfil.")
+            old_discord_id = int(member["discord_id"])
+            if old_discord_id != int(record["discord_id"]):
+                old_registration = await self._upsert(
+                    connection,
+                    guild_id=int(record["guild_id"]),
+                    discord_id=old_discord_id,
+                    status="BLOCKED",
+                    access_tier="REGISTERED_VISITOR",
+                    source="ADMIN_APPROVAL",
+                    mta_nick=str(member["mta_nick"]),
+                    bgr_id=str(member["character_id"] or "") or None,
+                    conflict_code="IDENTITY_REBOUND_TO_ANOTHER_DISCORD",
+                    conflict_member_id=member_id,
+                    sync_status="PENDING",
+                    reviewed_by=reviewer_id,
+                    review_reason=reason,
+                )
+                await self._event(
+                    connection,
+                    guild_id=int(record["guild_id"]),
+                    registration_id=int(old_registration["id"]),
+                    event_type="REGISTRATION_ACCESS_REVOKED",
+                    actor_id=reviewer_id,
+                    source="ADMIN_APPROVAL",
+                    metadata={"new_discord_id": int(record["discord_id"]), "member_id": member_id},
+                )
+            await connection.execute(
+                "UPDATE members SET discord_id=?, updated_at=? WHERE id=?",
+                (record["discord_id"], now, member_id),
+            )
+            tier = (
+                self._tier_for_member(member)
+                if member["status"] == "ACTIVE"
+                else "REGISTERED_VISITOR"
+            )
+            status = "REGISTERED" if member["status"] == "ACTIVE" else "BLOCKED"
+            await connection.execute(
+                """
+                UPDATE registration_gate_records
+                SET status=?, access_tier=?, mta_nick=?, bgr_id=?, member_id=?,
+                    conflict_code=NULL, conflict_member_id=NULL, sync_status='PENDING',
+                    sync_error=NULL, source='ADMIN_APPROVAL', completed_at=?, reviewed_at=?,
+                    reviewed_by=?, review_reason=?, version=version+1, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    status,
+                    tier,
+                    member["mta_nick"],
+                    member["character_id"],
+                    member_id,
+                    now if status == "REGISTERED" else None,
+                    now,
+                    reviewer_id,
+                    reason.strip(),
+                    now,
+                    registration_id,
+                ),
+            )
+            if status == "REGISTERED":
+                await self._enqueue_member_sync(
+                    connection,
+                    int(record["guild_id"]),
+                    int(record["discord_id"]),
+                    reviewer_id,
+                )
+            await self._event(
+                connection,
+                guild_id=int(record["guild_id"]),
+                registration_id=registration_id,
+                event_type="REGISTRATION_IDENTITY_LINKED",
+                actor_id=reviewer_id,
+                source="ADMIN_APPROVAL",
+                metadata={"member_id": member_id, "previous_discord_id": old_discord_id},
+            )
+            await self.audit.record(
+                int(record["guild_id"]),
+                "REGISTRATION_IDENTITY_LINKED",
+                actor_id=reviewer_id,
+                target_id=int(record["discord_id"]),
+                before={"member_id": member_id, "discord_id": old_discord_id},
+                after={"member_id": member_id, "discord_id": int(record["discord_id"])},
+                reason=reason,
+                connection=connection,
+            )
+        return await self.get(registration_id)
+
+    async def correct_bgr_id(
+        self,
+        registration_id: int,
+        *,
+        bgr_id: str,
+        reviewer_id: int,
+        reason: str,
+    ):
+        _, normalized_id = self._normalize_identity("OK", bgr_id)
+        if not reason.strip():
+            raise ValidationError("Informe o motivo da correção.")
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
+            )
+            record = await cursor.fetchone()
+            if not record:
+                raise NotFoundError("Cadastro não encontrado.")
+            conflict = await self._member_by_bgr(connection, int(record["guild_id"]), normalized_id)
+            if conflict and int(conflict["discord_id"]) != int(record["discord_id"]):
+                raise ConflictError("O ID corrigido também pertence a outro perfil.")
+            now = utc_now_ms()
+            await connection.execute(
+                """
+                UPDATE registration_gate_records
+                SET bgr_id=?, status='PENDING', conflict_code=NULL, conflict_member_id=NULL,
+                    reviewed_at=?, reviewed_by=?, review_reason=?, version=version+1, updated_at=?
+                WHERE id=?
+                """,
+                (normalized_id, now, reviewer_id, reason.strip(), now, registration_id),
+            )
+            await self.audit.record(
+                int(record["guild_id"]),
+                "REGISTRATION_ID_CORRECTED",
+                actor_id=reviewer_id,
+                target_id=int(record["discord_id"]),
+                before={"bgr_id": record["bgr_id"]},
+                after={"bgr_id": normalized_id, "status": "PENDING"},
+                reason=reason,
+                connection=connection,
+            )
+        return await self.get(registration_id)
+
+    async def reject(
+        self, registration_id: int, *, reviewer_id: int, reason: str
+    ):
+        if not reason.strip():
+            raise ValidationError("Informe o motivo da negativa.")
+        now = utc_now_ms()
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
+            )
+            record = await cursor.fetchone()
+            if not record:
+                raise NotFoundError("Cadastro não encontrado.")
+            if record["status"] not in {"PENDING", "REQUIRES_REVIEW"}:
+                raise ConflictError("Este cadastro não está disponível para negativa.")
+            await connection.execute(
+                """
+                UPDATE registration_gate_records
+                SET status='BLOCKED', sync_status='PENDING', source='ADMIN_APPROVAL',
+                    reviewed_at=?, reviewed_by=?, review_reason=?, version=version+1, updated_at=?
+                WHERE id=? AND status IN ('PENDING','REQUIRES_REVIEW')
+                """,
+                (now, reviewer_id, reason.strip(), now, registration_id),
+            )
+            await self._event(
+                connection,
+                guild_id=int(record["guild_id"]),
+                registration_id=registration_id,
+                event_type="REGISTRATION_REJECTED",
+                actor_id=reviewer_id,
+                source="ADMIN_APPROVAL",
+                metadata={"reason": reason.strip()},
+            )
+            await self.audit.record(
+                int(record["guild_id"]),
+                "REGISTRATION_REJECTED",
+                actor_id=reviewer_id,
+                target_id=int(record["discord_id"]),
+                before={"status": record["status"]},
+                after={"status": "BLOCKED"},
+                reason=reason,
+                connection=connection,
+            )
+        return await self.get(registration_id)
+
+    async def mark_sync(
+        self,
+        registration_id: int,
+        *,
+        success: bool,
+        actor_id: int | None = None,
+        error: str | None = None,
+    ) -> None:
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
+            )
+            record = await cursor.fetchone()
+            if not record:
+                raise NotFoundError("Cadastro não encontrado.")
+            now = utc_now_ms()
+            await connection.execute(
+                """
+                UPDATE registration_gate_records SET sync_status=?, sync_error=?,
+                    last_attempt_at=?, version=version+1, updated_at=? WHERE id=?
+                """,
+                ("SYNCED" if success else "FAILED", None if success else (error or "erro")[:500], now, now, registration_id),
+            )
+            event_type = (
+                "REGISTRATION_ACCESS_GRANTED"
+                if success and record["status"] == "REGISTERED"
+                else "REGISTRATION_ACCESS_REVOKED"
+                if success
+                else "REGISTRATION_SYNC_FAILED"
+            )
+            await self._event(
+                connection,
+                guild_id=int(record["guild_id"]),
+                registration_id=registration_id,
+                event_type=event_type,
+                actor_id=actor_id,
+                source="SYSTEM_RECONCILIATION",
+                metadata={"error": error[:500] if error else None},
+            )
+            await self.audit.record(
+                int(record["guild_id"]),
+                event_type,
+                actor_id=actor_id,
+                target_id=int(record["discord_id"]),
+                after={"registration_id": registration_id, "sync_status": "SYNCED" if success else "FAILED"},
+                reason=error,
+                connection=connection,
+                deliver_immediately=False,
+            )
+
+    async def queue(self, guild_id: int, *, limit: int = 100):
+        return await self.database.fetchall(
+            """
+            SELECT * FROM registration_gate_records
+            WHERE guild_id=? AND status IN ('PENDING','REQUIRES_REVIEW')
+            ORDER BY CASE status WHEN 'REQUIRES_REVIEW' THEN 0 ELSE 1 END,
+                     submitted_at, id LIMIT ?
+            """,
+            (guild_id, max(1, min(limit, 250))),
+        )
+
+    async def pending_sync(self, guild_id: int, *, limit: int = 100):
+        return await self.database.fetchall(
+            """
+            SELECT * FROM registration_gate_records
+            WHERE guild_id=? AND sync_status IN ('PENDING','FAILED')
+            ORDER BY last_attempt_at, updated_at, id LIMIT ?
+            """,
+            (guild_id, max(1, min(limit, 250))),
+        )
+
+    async def counts(self, guild_id: int) -> dict[str, int]:
+        rows = await self.database.fetchall(
+            """
+            SELECT status, COUNT(*) AS total FROM registration_gate_records
+            WHERE guild_id=? GROUP BY status
+            """,
+            (guild_id,),
+        )
+        result = {status: 0 for status in REGISTRATION_STATUSES}
+        result.update({str(row["status"]): int(row["total"]) for row in rows})
+        since = utc_now_ms() - 24 * 60 * 60 * 1000
+        completed = await self.database.fetchone(
+            """
+            SELECT COUNT(*) AS total FROM registration_gate_records
+            WHERE guild_id=? AND status='REGISTERED' AND completed_at>=?
+            """,
+            (guild_id, since),
+        )
+        missing_id = await self.database.fetchone(
+            """
+            SELECT COUNT(*) AS total FROM members
+            WHERE guild_id=? AND status='ACTIVE'
+              AND (character_id IS NULL OR trim(character_id)='')
+            """,
+            (guild_id,),
+        )
+        result["COMPLETED_LAST_24H"] = int(completed["total"] if completed else 0)
+        result["MEMBERS_WITHOUT_ID"] = int(missing_id["total"] if missing_id else 0)
+        return result
+
+    async def set_configuration(
+        self,
+        guild_id: int,
+        values: Mapping[str, Any],
+        *,
+        actor_id: int,
+    ) -> dict[str, Any]:
+        unknown = set(values) - GATE_SETTING_KEYS
+        if unknown:
+            raise ValidationError("Configurações desconhecidas: " + ", ".join(sorted(unknown)))
+        before = {key: await self.settings.get(guild_id, key) for key in values}
+        async with self.database.transaction() as connection:
+            for key, value in values.items():
+                await self.settings.set(guild_id, key, value, actor_id, connection)
+            await self.audit.record(
+                guild_id,
+                "REGISTRATION_GATE_CONFIGURATION_CHANGED",
+                actor_id=actor_id,
+                before=before,
+                after=dict(values),
+                connection=connection,
+            )
+        return {key: await self.settings.get(guild_id, key) for key in GATE_SETTING_KEYS}
+
+    async def classify_resource(
+        self,
+        guild_id: int,
+        *,
+        resource_type: str,
+        resource_id: int,
+        internal_key: str,
+        access_class: str,
+        actor_id: int | None,
+    ) -> None:
+        normalized_type = resource_type.upper()
+        normalized_class = access_class.upper()
+        if normalized_type not in {"CATEGORY", "CHANNEL"}:
+            raise ValidationError("Tipo de recurso inválido.")
+        if normalized_class not in ACCESS_CLASSES:
+            raise ValidationError("Classificação de acesso inválida.")
+        now = utc_now_ms()
+        async with self.database.transaction() as connection:
+            await connection.execute(
+                """
+                INSERT INTO registration_access_classifications(
+                    guild_id, resource_type, resource_id, internal_key, access_class,
+                    created_at, created_by, updated_at, updated_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, resource_type, resource_id) DO UPDATE SET
+                    internal_key=excluded.internal_key, access_class=excluded.access_class,
+                    updated_at=excluded.updated_at, updated_by=excluded.updated_by
+                """,
+                (
+                    guild_id,
+                    normalized_type,
+                    resource_id,
+                    internal_key,
+                    normalized_class,
+                    now,
+                    actor_id,
+                    now,
+                    actor_id,
+                ),
+            )
+
+    async def classifications(self, guild_id: int):
+        return await self.database.fetchall(
+            """
+            SELECT * FROM registration_access_classifications
+            WHERE guild_id=? ORDER BY resource_type, internal_key
+            """,
+            (guild_id,),
+        )
+
+    async def store_permission_snapshot(
+        self,
+        guild_id: int,
+        snapshot: Mapping[str, Any],
+        *,
+        actor_id: int | None,
+        status: str = "PREVIEW",
+    ) -> str:
+        operation_id = str(uuid.uuid4())
+        payload = json.dumps(dict(snapshot), ensure_ascii=False, sort_keys=True)
+        await self.database.execute(
+            """
+            INSERT INTO registration_permission_snapshots(
+                guild_id, operation_id, snapshot_json, snapshot_sha256,
+                status, created_by, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                guild_id,
+                operation_id,
+                payload,
+                hashlib.sha256(payload.encode("utf-8")).hexdigest(),
+                status,
+                actor_id,
+                utc_now_ms(),
+            ),
+        )
+        return operation_id
+
+    async def record_finding(
+        self,
+        guild_id: int,
+        finding_type: str,
+        *,
+        fingerprint: str,
+        evidence: Mapping[str, Any],
+        resource_id: int | None = None,
+        discord_id: int | None = None,
+    ) -> None:
+        now = utc_now_ms()
+        await self.database.execute(
+            """
+            INSERT INTO registration_access_findings(
+                guild_id, finding_type, resource_id, discord_id, evidence_json,
+                fingerprint, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, fingerprint) DO UPDATE SET
+                evidence_json=excluded.evidence_json, status='OPEN',
+                resolved_at=NULL, resolution=NULL
+            """,
+            (
+                guild_id,
+                finding_type,
+                resource_id,
+                discord_id,
+                json.dumps(dict(evidence), ensure_ascii=False, sort_keys=True),
+                fingerprint,
+                now,
+            ),
+        )
+
+    async def _enqueue_member_sync(
+        self,
+        connection: aiosqlite.Connection,
+        guild_id: int,
+        discord_id: int,
+        actor_id: int,
+    ) -> None:
+        now = utc_now_ms()
+        await connection.execute(
+            """
+            INSERT INTO web_action_outbox(
+                guild_id, action_type, target_discord_id, payload_json,
+                requested_by, correlation_id, available_at, created_at
+            ) VALUES (?, 'MEMBER_SYNC', ?, '{}', ?, ?, ?, ?)
+            """,
+            (guild_id, discord_id, actor_id, str(uuid.uuid4()), now, now),
+        )
+
+    async def _create_onboarding_checklist(
+        self, connection: aiosqlite.Connection, guild_id: int, member_id: int
+    ) -> None:
+        await connection.execute(
+            """
+            INSERT INTO recruit_onboarding_checklists(
+                guild_id, member_id, registration_status, updated_at
+            ) VALUES (?, ?, 'COMPLETED', ?)
+            ON CONFLICT(guild_id, member_id) DO UPDATE SET
+                registration_status='COMPLETED', updated_at=excluded.updated_at
+            """,
+            (guild_id, member_id, utc_now_ms()),
+        )
