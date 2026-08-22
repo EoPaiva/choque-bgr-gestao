@@ -159,3 +159,14 @@ para a decisão arquitetural do Programa Web.
 - O snapshot final foi enviado ao repositório privado no commit `5f1b8340410807c575780f17c1d25b9b60441eb5`.
   Security gate `32587617947` e CodeQL `32587617965` passaram. A observação pós-corte confirmou uma
   única instância remota, nenhum erro fatal, health Railway ok, Vercel 200 e bot local offline.
+
+## Continuidade da Fase 19, Portaria e desligamento — parcial em 2026-08-22
+
+- Pedidos de cadastro agora são publicados no canal de aprovação e reconciliados por retry; decisões
+  arquivam o resultado de forma idempotente. O desligamento usa o sincronizador central e restaura o
+  apelido anterior ao primeiro nome oficial.
+- O corte local passou 272 testes Python e 29 testes web, além dos demais gates. O checkpoint privado
+  foi publicado no commit `436aa57ba67b5bff6e81d455034b90904edc6d8b`.
+- O rollout real permanece pendente: a Railway recusou novamente o upload por indisponibilidade do
+  plano gratuito durante horário de pico. Serviço, volume e banco persistente continuam preservados;
+  nenhuma publicação desatualizada ou alternativa paga foi iniciada.

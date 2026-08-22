@@ -230,6 +230,12 @@ credenciais, menor privilégio e validações humanas continuam dívida obrigat�
     volume, variáveis e domínio permanecem preservados, mas o bot remoto está offline até a
     plataforma aceitar novo deployment. Não iniciar instância com banco desatualizado.
 
+    Continuidade verificada às 17:09 BRT: nova tentativa de `railway up` foi novamente recusada
+    pela indisponibilidade de deploy gratuito em `us-west2` durante o horário de pico. O checkpoint
+    privado desta implementação foi publicado no `main` do repositório privado no commit
+    `436aa57ba67b5bff6e81d455034b90904edc6d8b`, sem alterar o índice ou a árvore local. A página
+    pública de acompanhamento permanece disponível e informa corretamente a manutenção do runtime.
+
 Regras obrigatórias:
 
 - reutilizar `RankSyncService`, `format_member_nickname()` e `PermissionService`; não criar fluxo

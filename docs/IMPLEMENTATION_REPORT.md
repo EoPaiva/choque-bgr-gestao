@@ -706,3 +706,8 @@ Fora do escopo atual: eventos, API e integração MTA.
   para garantir instância única, porém a plataforma bloqueou upload e redeploy durante a janela de pico
   do plano gratuito. Serviço, volume, variáveis e domínio permanecem preservados; o bot remoto está
   offline e a fase continua aberta até publicação, reconciliação e validação Discord reais.
+- Uma nova tentativa controlada às 17:09 BRT recebeu o mesmo bloqueio regional de horário de pico.
+  Nenhuma instância, banco ou recurso pago alternativo foi criado. O snapshot privado da fase foi
+  publicado no commit `436aa57ba67b5bff6e81d455034b90904edc6d8b`; a árvore de trabalho local
+  permaneceu preservada. O status Vercel segue em `https://web-plum-tau-82.vercel.app/status` com
+  HTTP 200 e mensagem de manutenção coerente com o estado operacional.

@@ -1682,3 +1682,18 @@ Programa Web. Tudo continua na ordem de
 - O alias Vercel respondeu 200 em `/status` e `/login`, exibiu `PRODUÇÃO ONLINE` e `EXCEÇÃO`, publicou
   o provider Discord e redirecionou `/dashboard` sem sessão com HTTP 307 para `/login`. O login
   interativo com contas reais permanece uma validação humana, assim como rotação e menor privilégio.
+
+## 63. Checkpoint da Fase 19 e bloqueio operacional atual em 2026-08-22
+
+- A Fase 19 local, incluindo entrega de cadastros da Portaria para revisão e restauração do apelido
+  original após desligamento, está preservada no repositório privado no commit
+  `436aa57ba67b5bff6e81d455034b90904edc6d8b`. O push usou índice isolado e não limpou nem
+  reescreveu a árvore Git local.
+- Os gates locais passaram com 272 testes Python e 29 testes web, Ruff, compileall, check da migration
+  23, secret scan, ESLint, TypeScript e build.
+- O serviço Railway está offline. O serviço, domínio, variáveis e volume `/data` permanecem
+  preservados, mas duas tentativas de upload foram recusadas pelo bloqueio de deploy gratuito em
+  horário de pico. Não restaurar backup local antigo nem iniciar segunda instância.
+- A página pública `https://web-plum-tau-82.vercel.app/status` responde 200 e mostra manutenção de
+  deploy. A Fase 19 só pode ser fechada após rollout, reconciliação e validação Discord reais; o item
+  24 da Discloud continua obrigatoriamente por último.
