@@ -643,6 +643,11 @@ Fora do escopo atual: eventos, API e integração MTA.
 - O workflow CodeQL final passou; os artefatos foram baixados e inspecionados com zero resultados em
   `python.sarif` e zero em `javascript.sarif`. A API recusou branch protection com HTTP 403 por
   exigir GitHub Pro no repositório privado; nenhuma redução de privacidade foi feita como contorno.
-- Deploy Vercel aguarda somente a autorização OAuth do CLI. O rollout completo de OAuth/API/worker
-  permanece bloqueado por rotação do token, redução das permissões do cargo do bot e reautenticação
-  Railway; publicar antes disso contrariaria o gate `FAIL` documentado em `SECURITY.md`.
+- O OAuth do CLI Vercel foi concluído e `/status` está publicado em
+  `https://web-plum-tau-82.vercel.app/status`. A prova de produção registrou HTTP 200, título
+  correto, indicadores `20 / 22`, `235+` e `RETIDO`, zero erros de console/overlay e capturas
+  responsivas em desktop/mobile. O conector reconhece a equipe, mas retornou 403 ao listar o projeto;
+  por isso a evidência de disponibilidade foi obtida diretamente da URL pública e pelo navegador.
+- O rollout completo de OAuth/API/worker permanece bloqueado por rotação do token, redução das
+  permissões do cargo do bot e reautenticação Railway; publicar antes disso contrariaria o gate
+  `FAIL` documentado em `SECURITY.md`.

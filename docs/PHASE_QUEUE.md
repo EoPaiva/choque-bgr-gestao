@@ -172,11 +172,12 @@ Regras obrigatórias:
    categorias exclusivas foram criadas com snapshot reversível; a única sala histórica foi preservada
    e validada com 8/8 controles. Uma matriz temporária, removida ao final, comprovou as permissões
    efetivas de solicitante, visitante, membro-base, cargo responsável, Comando e bot.
-22. ⚠️ **Publicação final em andamento; bloqueio externo registrado em 2026-08-22.** O repositório
+22. ⚠️ **GitHub e status Vercel publicados; rollout operacional bloqueado externamente em 2026-08-22.** O repositório
    privado `EoPaiva/choque-bgr-gestao` recebeu um commit-raiz limpo, sem histórico legado, bancos,
    `.env`, logs ou secrets. Alertas de vulnerabilidade e correções automáticas foram ativados; o
-   plano atual não oferece secret scanning privado. A página pública `/status` foi implementada e
-   validada em desktop/mobile. O deploy Vercel aguarda autorização OAuth do CLI. O Centro de
+   plano atual não oferece secret scanning privado. A página pública `/status` foi implementada,
+   publicada em `https://web-plum-tau-82.vercel.app/status` e validada com HTTP 200, conteúdo
+   esperado, zero erros de console/overlay e layout desktop/mobile. O Centro de
    Comando operacional permanece deliberadamente fechado até rotação do token, remoção de
    Administrator/permissões excessivas do cargo do bot e reautenticação do Railway. SQLite foi
    corrigido para um único runtime Railway com um volume, sem réplicas; não publicar dois serviços
@@ -192,6 +193,6 @@ Regras obrigatórias:
 
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
-usuário autorizar um separador visual diferente. O **item atual é o 22**; a parte GitHub e o código
-do status estão concluídos, mas o deploy externo aguarda a autorização Vercel e o rollout operacional
-continua retido pelo gate de segurança.
+usuário autorizar um separador visual diferente. No **item 22**, o GitHub privado e o status Vercel
+estão concluídos. O rollout operacional continua retido pelo gate de segurança e pela reautenticação
+Railway; não existe outra etapa segura e autorizada antes dessas ações humanas.

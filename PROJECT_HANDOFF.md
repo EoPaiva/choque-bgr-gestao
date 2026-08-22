@@ -1570,7 +1570,7 @@ Programa Web. Tudo continua na ordem de
   redução humana das permissões do cargo do bot.
 - Próximo item em execução: publicação final privada no GitHub e Centro de Comando na Vercel.
 
-## 60. Publicação final — GitHub concluído, deploy externo retido em 2026-08-22
+## 60. Publicação final — GitHub e status Vercel concluídos, rollout operacional retido em 2026-08-22
 
 - Foi criado `https://github.com/EoPaiva/choque-bgr-gestao` como repositório privado. O primeiro
   push usou um commit-raiz gerado por índice Git isolado, sem incluir o histórico antigo que pode
@@ -1593,14 +1593,18 @@ Programa Web. Tudo continua na ordem de
 - A topologia Railway foi corrigida: SQLite não usa dois serviços. `deploy/railway.combined.toml` e
   `scripts/run_combined.py` executam migrations e supervisionam bot + FastAPI em um único serviço,
   um volume e uma réplica. Os dois TOMLs antigos ficam somente para o corte PostgreSQL futuro.
-- `/status` é uma página pública sem secrets que mostra 20/22 fases, o gate retido e o estado da
-  publicação. Passou inspeção visual em 1440 px e 390 px, 17 Vitest, typecheck, ESLint e build.
+- `/status` foi publicado em `https://web-plum-tau-82.vercel.app/status`. A página é pública, não
+  recebe secrets e mostra 20/22 fases, o gate retido e o estado da publicação. A validação real
+  confirmou HTTP 200, título `Centro de Comando | CHOQUE - BGR`, indicadores `20 / 22`, `235+` e
+  `RETIDO`, zero erros de console/overlay e renderização responsiva em desktop e mobile.
 - QA consolidado desta etapa: Ruff, compileall, **223 pytest**, check v22, secret scan, npm audit,
   **17 Vitest**, typecheck, ESLint, build e **6 E2E**. O bot local permanece online.
-- O CLI Vercel 59.4.0 está instalado, mas a conta ainda precisa autorizar o device OAuth para o
-  deploy. Railway também exige reautenticação. O Centro de Comando operacional não será publicado
-  antes da rotação do token e da remoção humana de Administrator/permissões excessivas do cargo do
-  bot. Supabase permanece fora do rollout SQLite e nenhum projeto alheio foi tocado.
-- Continuidade exata: concluir OAuth Vercel e publicar `/status`; depois, somente após o gate humano,
-  autenticar Railway, montar `/data`, configurar secrets server-side, parar o bot local e promover o
-  runtime combinado sem duas sessões Discord.
+- O OAuth do CLI Vercel foi concluído e o projeto privado `web` recebeu seu primeiro deploy de
+  produção. O conector Vercel reconhece a equipe, porém não possui autorização para listar o novo
+  projeto (403); a publicação foi verificada independentemente pela URL pública e navegador.
+  Railway ainda exige reautenticação. O Centro de Comando operacional não será publicado antes da
+  rotação do token e da remoção humana de Administrator/permissões excessivas do cargo do bot.
+  Supabase permanece fora do rollout SQLite e nenhum projeto alheio foi tocado.
+- Continuidade exata: após o gate humano, autenticar Railway, montar `/data`, configurar secrets
+  server-side, parar o bot local e promover o runtime combinado sem duas sessões Discord. O status
+  público e o repositório privado já estão disponíveis; não há outra ação externa segura antes disso.
