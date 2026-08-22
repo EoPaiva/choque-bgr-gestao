@@ -46,20 +46,66 @@ async def sync_member_status_roles(
     to_remove = [role for role in target.roles if role.id in remove_ids and role.id not in add_ids]
     to_add = [guild.get_role(role_id) for role_id in add_ids if not target.get_role(role_id)]
     to_add = [role for role in to_add if role]
+    warnings: list[str] = []
     try:
         if to_remove:
             await target.remove_roles(*to_remove, reason=f"Sincronização de status: {status}")
         if to_add:
             await target.add_roles(*to_add, reason=f"Sincronização de status: {status}")
-    except discord.Forbidden:
+    except (discord.Forbidden, discord.HTTPException):
         await bot.services.audit.record(
             guild.id,
             "MEMBER_STATUS_ROLE_SYNC_FAILED",
             target_id=target.id,
             reason=f"Hierarquia ou permissão insuficiente para o status {status}",
         )
-        return "O status foi salvo, mas o Discord bloqueou a sincronização de cargos."
-    return None
+        warnings.append("O status foi salvo, mas o Discord bloqueou a sincronização de cargos.")
+
+    if status == "DISMISSED":
+        member = await bot.services.database.fetchone(
+            """
+            SELECT original_discord_nickname, original_nickname_captured
+            FROM members WHERE guild_id=? AND discord_id=?
+            """,
+            (guild.id, target.id),
+        )
+        if member and bool(member["original_nickname_captured"]):
+            original_nickname = member["original_discord_nickname"]
+            try:
+                if target.nick != original_nickname:
+                    await target.edit(
+                        nick=original_nickname,
+                        reason="Restauração do apelido anterior ao cadastro",
+                    )
+                await bot.services.audit.record(
+                    guild.id,
+                    "MEMBER_NICKNAME_RESTORED",
+                    target_id=target.id,
+                    before={"had_managed_nickname": target.nick is not None},
+                    after={
+                        "restored": True,
+                        "had_original_guild_nickname": original_nickname is not None,
+                    },
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                await bot.services.audit.record(
+                    guild.id,
+                    "MEMBER_NICKNAME_RESTORE_FAILED",
+                    target_id=target.id,
+                    reason="Hierarquia ou permissão insuficiente para restaurar o apelido",
+                )
+                warnings.append(
+                    "O Discord bloqueou a restauração do apelido anterior ao cadastro."
+                )
+        else:
+            await bot.services.audit.record(
+                guild.id,
+                "MEMBER_NICKNAME_RESTORE_SKIPPED",
+                target_id=target.id,
+                reason="Apelido anterior ao cadastro não estava disponível",
+            )
+            warnings.append("O apelido original não estava disponível para restauração automática.")
+    return " ".join(warnings) or None
 
 
 async def sync_member_identity(

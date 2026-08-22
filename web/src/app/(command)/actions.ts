@@ -121,7 +121,10 @@ const rankSettingSchema = z.object({
   prefix: z.string().trim().max(20),
   level: z.coerce.number().int().min(0).max(999),
   discordRoleId: z.union([z.literal(""), z.string().regex(/^\d+$/)]),
-  rbacProfile: z.enum(["MEMBRO", "GRADUADO", "INSTRUTOR", "COMANDO", "ADMINISTRADOR"]),
+  rbacProfile: z.enum([
+    "CANDIDATO", "RECRUTA", "MEMBRO", "GRADUADO", "INSTRUTOR",
+    "SUPERVISOR", "COMANDO", "ALTO_COMANDO", "ADMINISTRADOR",
+  ]),
   active: z.enum(["true", "false"]),
 });
 
@@ -162,27 +165,6 @@ export async function configureVoiceChannel(formData: FormData) {
         label: input.label || null,
         counts_toward_patrol_minimum: input.countsTowardPatrol === "true",
       }),
-    });
-  }
-  revalidatePath("/settings");
-}
-
-const rbacBindingSchema = z.object({
-  operation: z.enum(["upsert", "remove"]),
-  roleId: z.coerce.number().int().positive(),
-  profile: z.enum(["MEMBRO", "GRADUADO", "INSTRUTOR", "COMANDO", "ADMINISTRADOR"]).optional(),
-});
-
-export async function configureRbacBinding(formData: FormData) {
-  const input = rbacBindingSchema.parse(Object.fromEntries(formData));
-  if (input.operation === "remove") {
-    await commandCenterFetch(`/v1/settings/rbac-bindings/${input.roleId}`, {
-      method: "DELETE",
-    });
-  } else {
-    await commandCenterFetch("/v1/settings/rbac-bindings", {
-      method: "PUT",
-      body: JSON.stringify({ role_id: input.roleId, profile: input.profile }),
     });
   }
   revalidatePath("/settings");

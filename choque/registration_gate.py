@@ -88,6 +88,92 @@ class RegistrationGateService:
             "SELECT * FROM registration_gate_records WHERE id=?", (registration_id,)
         )
 
+    async def pending_review_notifications(self, guild_id: int, *, limit: int = 100):
+        return await self.database.fetchall(
+            """
+            SELECT * FROM registration_gate_records
+            WHERE guild_id=? AND status IN ('PENDING','REQUIRES_REVIEW')
+            ORDER BY submitted_at, id LIMIT ?
+            """,
+            (guild_id, limit),
+        )
+
+    async def undelivered_review_results(self, guild_id: int, *, limit: int = 100):
+        return await self.database.fetchall(
+            """
+            SELECT * FROM registration_gate_records
+            WHERE guild_id=? AND reviewed_at IS NOT NULL
+              AND status IN ('REGISTERED','BLOCKED')
+              AND delivery_status='PENDING'
+            ORDER BY reviewed_at, id LIMIT ?
+            """,
+            (guild_id, limit),
+        )
+
+    async def record_review_notification(
+        self,
+        registration_id: int,
+        channel_id: int,
+        message_id: int,
+    ) -> None:
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE registration_gate_records
+                SET review_channel_id=?, review_message_id=?, updated_at=?
+                WHERE id=? AND status IN ('PENDING','REQUIRES_REVIEW')
+                """,
+                (channel_id, message_id, utc_now_ms(), registration_id),
+            )
+            if cursor.rowcount != 1:
+                raise ConflictError("Esse cadastro não está mais aguardando revisão.")
+
+    async def mark_review_result_delivered(
+        self,
+        registration_id: int,
+        *,
+        actor_id: int | None,
+        channel_id: int,
+        message_id: int,
+    ) -> None:
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                "SELECT * FROM registration_gate_records WHERE id=?",
+                (registration_id,),
+            )
+            record = await cursor.fetchone()
+            if not record:
+                raise NotFoundError("Cadastro não encontrado.")
+            if record["status"] in {"PENDING", "REQUIRES_REVIEW"}:
+                raise ConflictError("Esse cadastro ainda aguarda revisão.")
+            if (
+                record["delivery_status"] == "DELIVERED"
+                and int(record["result_channel_id"] or 0) == channel_id
+                and int(record["result_message_id"] or 0) == message_id
+            ):
+                return
+            await connection.execute(
+                """
+                UPDATE registration_gate_records
+                SET result_channel_id=?, result_message_id=?, delivery_status='DELIVERED',
+                    updated_at=? WHERE id=?
+                """,
+                (channel_id, message_id, utc_now_ms(), registration_id),
+            )
+            await self.audit.record(
+                int(record["guild_id"]),
+                "REGISTRATION_REVIEW_RESULT_DELIVERED",
+                actor_id=actor_id,
+                target_id=int(record["discord_id"]),
+                after={
+                    "registration_id": registration_id,
+                    "status": str(record["status"]),
+                    "result_channel_id": channel_id,
+                    "result_message_id": message_id,
+                },
+                connection=connection,
+            )
+
     async def _member_by_discord(
         self, connection: aiosqlite.Connection, guild_id: int, discord_id: int
     ):
@@ -1072,9 +1158,20 @@ class RegistrationGateService:
             INSERT INTO web_action_outbox(
                 guild_id, action_type, target_discord_id, payload_json,
                 requested_by, correlation_id, available_at, created_at
-            ) VALUES (?, 'MEMBER_SYNC', ?, '{}', ?, ?, ?, ?)
+            ) VALUES (?, 'MEMBER_SYNC', ?, ?, ?, ?, ?, ?)
             """,
-            (guild_id, discord_id, actor_id, str(uuid.uuid4()), now, now),
+            (
+                guild_id,
+                discord_id,
+                json.dumps(
+                    {"source": "REGISTRATION", "flow": "PORTARIA_DIGITAL"},
+                    ensure_ascii=False,
+                ),
+                actor_id,
+                str(uuid.uuid4()),
+                now,
+                now,
+            ),
         )
 
     async def _create_onboarding_checklist(

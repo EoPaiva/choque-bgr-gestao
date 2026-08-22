@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHash, createHmac, randomUUID } from "node:crypto";
 
+import { normalizeAccessContext, type AccessContext } from "@/lib/access";
 import { getDiscordSessionIdentity } from "@/lib/identity";
 export type { AccessContext } from "@/lib/access";
 
@@ -123,6 +124,21 @@ export async function commandCenterFetch<T>(
     );
   }
   return (await response.json()) as T;
+}
+
+/** Usa o novo DTO de identidade e mantém compatibilidade durante o rollout da API. */
+export async function getAccessContext(): Promise<AccessContext> {
+  try {
+    return normalizeAccessContext(await commandCenterFetch<unknown>("/v1/me"));
+  } catch (error) {
+    if (
+      !(error instanceof CommandCenterApiError)
+      || (error.status !== 404 && error.status !== 405)
+    ) {
+      throw error;
+    }
+    return normalizeAccessContext(await commandCenterFetch<unknown>("/v1/context"));
+  }
 }
 
 function integrationConfiguration() {

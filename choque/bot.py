@@ -128,6 +128,7 @@ class ChoqueBot(commands.Bot):
             security,
         )
         if self.guild_id:
+            await permissions.ensure_defaults(self.guild_id)
             await recruitment.ensure_defaults(self.guild_id)
             await recruitment_analysis.ensure_defaults(self.guild_id)
         self.web_action_worker = WebActionWorker(database, rank_sync, audit, self)

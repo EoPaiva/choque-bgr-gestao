@@ -7,9 +7,9 @@ describe("project status page", () => {
   it("shows the production exception without hiding the security debt", () => {
     render(<ProjectStatusPage />);
 
-    expect(screen.getByText("20 / 22")).toBeInTheDocument();
-    expect(screen.getByText("EXCEÇÃO")).toBeInTheDocument();
-    expect(screen.getByText("PRODUÇÃO ONLINE")).toBeInTheDocument();
+    expect(screen.getByText("21 / 24")).toBeInTheDocument();
+    expect(screen.getByText("PAUSADO")).toBeInTheDocument();
+    expect(screen.getByText("MANUTENÇÃO DE DEPLOY")).toBeInTheDocument();
     expect(screen.getByText("Rotação de credenciais e permissões mínimas")).toBeInTheDocument();
   });
 });

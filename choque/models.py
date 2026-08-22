@@ -21,11 +21,28 @@ class ShiftStatus(StrEnum):
 
 
 class RbacProfile(StrEnum):
+    CANDIDATE = "CANDIDATO"
+    RECRUIT = "RECRUTA"
     MEMBER = "MEMBRO"
     GRADUATE = "GRADUADO"
     INSTRUCTOR = "INSTRUTOR"
+    SUPERVISOR = "SUPERVISOR"
     COMMAND = "COMANDO"
+    HIGH_COMMAND = "ALTO_COMANDO"
     ADMIN = "ADMINISTRADOR"
+
+
+RBAC_PROFILE_METADATA: dict[RbacProfile, tuple[str, int]] = {
+    RbacProfile.CANDIDATE: ("Candidato", 10),
+    RbacProfile.RECRUIT: ("Recruta", 20),
+    RbacProfile.MEMBER: ("Membro", 30),
+    RbacProfile.GRADUATE: ("Graduado", 40),
+    RbacProfile.INSTRUCTOR: ("Instrutor", 45),
+    RbacProfile.SUPERVISOR: ("Supervisor", 50),
+    RbacProfile.COMMAND: ("Comando", 70),
+    RbacProfile.HIGH_COMMAND: ("Alto Comando", 90),
+    RbacProfile.ADMIN: ("Administrador técnico", 100),
+}
 
 
 class PersonnelActionType(StrEnum):

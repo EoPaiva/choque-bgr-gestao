@@ -1,9 +1,10 @@
+import Link from "next/link";
+
 import { DataTable, PageHeader, SectionHeader, Status } from "@/components/ui";
 import { commandCenterFetch } from "@/lib/api";
 import { label } from "@/lib/format";
 
 import {
-  configureRbacBinding,
   configureVoiceChannel,
   updateChannelSetting,
   updateGeneralSetting,
@@ -15,7 +16,6 @@ type SettingsData = {
   general: { setting_key: string; value: unknown; source: string }[];
   ranks: Row[];
   voice_channels: Row[];
-  rbac_bindings: Row[];
   patrol_channels: Row[];
   panels: Row[];
   maintenance: Row[];
@@ -61,9 +61,13 @@ export default async function SettingsPage() {
   const textChannels = data.discord_resources.filter((row) => row.resource_type === "TEXT_CHANNEL");
   const roles = data.discord_resources.filter((row) => row.resource_type === "ROLE");
   const voiceResources = data.discord_resources.filter((row) => row.resource_type === "VOICE_CHANNEL");
-  const roleNames = Object.fromEntries(roles.map((role) => [String(role.resource_id), role.name]));
   return <>
-    <PageHeader code="SYS / 01" title="Configurações" description="Parâmetros por registry de IDs. Nomes visuais nunca são usados como identificadores." />
+    <PageHeader
+      code="SYS / 01"
+      title="Configurações"
+      description="Parâmetros por registry de IDs. Nomes visuais nunca são usados como identificadores."
+      actions={<Link className="button button-secondary" href="/discord">Mapeamento Discord</Link>}
+    />
     <section className="command-section settings-section"><SectionHeader index="01" title="Regras operacionais" meta="Valores padrão e persistidos" />
       <div className="settings-grid">{editableGeneral.map((key) => {
         const value = byKey[key]; const valueType = typeOf(value);
@@ -76,7 +80,7 @@ export default async function SettingsPage() {
       <div className="settings-grid">{channelKeys.map((key) => <form action={updateChannelSetting} className="setting-row" key={key}><div><strong>{label(key)}</strong><span>Registry Discord</span></div><input type="hidden" name="key" value={key} /><select name="resourceId" defaultValue={String(byKey[key] ?? "")} required><option value="" disabled>Selecione um canal</option>{textChannels.map((channel) => <option key={String(channel.resource_id)} value={String(channel.resource_id)}>{String(channel.name)}</option>)}</select><button className="button button-secondary compact" type="submit">Vincular</button></form>)}</div>
     </section>
     <section className="command-section settings-section"><SectionHeader index="03" title="Patentes e RBAC" meta={`${data.ranks.length} níveis cadastrados`} />
-      <div className="rank-settings">{data.ranks.map((rank) => <form action={updateRankSetting} className="rank-setting-row" key={String(rank.id)}><code>{String(rank.level).padStart(2, "0")}</code><input type="hidden" name="rankId" value={String(rank.id)} /><label>Patente<input name="name" defaultValue={String(rank.name)} required /></label><label>Sigla<input name="prefix" defaultValue={String(rank.prefix ?? "")} /></label><label>Nível<input name="level" type="number" defaultValue={String(rank.level)} required /></label><label>Cargo Discord<select name="discordRoleId" defaultValue={String(rank.discord_role_id ?? "")}><option value="">Sem vínculo</option>{roles.map((role) => <option value={String(role.resource_id)} key={String(role.resource_id)}>{String(role.name)}</option>)}</select></label><label>Perfil<select name="rbacProfile" defaultValue={String(rank.rbac_profile)}>{["MEMBRO", "GRADUADO", "INSTRUTOR", "COMANDO", "ADMINISTRADOR"].map((profile) => <option key={profile}>{profile}</option>)}</select></label><input type="hidden" name="active" value={String(Boolean(rank.active))} /><button className="button button-secondary compact" type="submit">Atualizar</button></form>)}</div>
+      <div className="rank-settings">{data.ranks.map((rank) => <form action={updateRankSetting} className="rank-setting-row" key={String(rank.id)}><code>{String(rank.level).padStart(2, "0")}</code><input type="hidden" name="rankId" value={String(rank.id)} /><label>Patente<input name="name" defaultValue={String(rank.name)} required /></label><label>Sigla<input name="prefix" defaultValue={String(rank.prefix ?? "")} /></label><label>Nível<input name="level" type="number" defaultValue={String(rank.level)} required /></label><label>Cargo Discord<select name="discordRoleId" defaultValue={String(rank.discord_role_id ?? "")}><option value="">Sem vínculo</option>{roles.map((role) => <option value={String(role.resource_id)} key={String(role.resource_id)}>{String(role.name)}</option>)}</select></label><label>Perfil<select name="rbacProfile" defaultValue={String(rank.rbac_profile)}>{["CANDIDATO", "RECRUTA", "MEMBRO", "GRADUADO", "INSTRUTOR", "SUPERVISOR", "COMANDO", "ALTO_COMANDO", "ADMINISTRADOR"].map((profile) => <option key={profile}>{profile}</option>)}</select></label><input type="hidden" name="active" value={String(Boolean(rank.active))} /><button className="button button-secondary compact" type="submit">Atualizar</button></form>)}</div>
     </section>
     <section className="command-section settings-section"><SectionHeader index="04" title="Calls autorizadas" meta={`${voiceResources.length} calls disponíveis no snapshot`} />
       <form action={configureVoiceChannel} className="inline-config-form">
@@ -92,19 +96,6 @@ export default async function SettingsPage() {
         { key: "service_allowed", label: "SERVIÇO", render: (row) => <Status value={row.service_allowed ? "ALLOWED" : "BLOCKED"} /> },
         { key: "counts_toward_patrol_minimum", label: "CONTA PATRULHA", render: (row) => <Status value={row.counts_toward_patrol_minimum ? "VALID" : "NO"} /> },
         { key: "action", label: "AÇÃO", render: (row) => <form action={configureVoiceChannel}><input name="operation" type="hidden" value="remove" /><input name="channelId" type="hidden" value={String(row.channel_id)} /><input name="countsTowardPatrol" type="hidden" value="true" /><button className="button button-danger compact" type="submit">Remover</button></form> },
-      ]} />
-    </section>
-    <section className="command-section"><SectionHeader index="05" title="Permissões por cargo" meta="RBAC vinculado por role ID" />
-      <form action={configureRbacBinding} className="inline-config-form">
-        <input name="operation" type="hidden" value="upsert" />
-        <label>Cargo<select name="roleId" required><option value="">Selecione por ID</option>{roles.map((role) => <option key={String(role.resource_id)} value={String(role.resource_id)}>{String(role.name)}</option>)}</select></label>
-        <label>Perfil<select name="profile" defaultValue="MEMBRO">{["MEMBRO", "GRADUADO", "INSTRUTOR", "COMANDO", "ADMINISTRADOR"].map((profile) => <option key={profile}>{profile}</option>)}</select></label>
-        <button className="button button-primary" type="submit">Vincular perfil</button>
-      </form>
-      <DataTable rows={data.rbac_bindings} rowKey="role_id" columns={[
-        { key: "role_id", label: "CARGO", render: (row) => <><strong>{String(roleNames[String(row.role_id)] ?? "Cargo não encontrado")}</strong><br /><code>{String(row.role_id)}</code></> },
-        { key: "profile", label: "PERFIL", render: (row) => <Status value={row.profile} /> },
-        { key: "action", label: "AÇÃO", render: (row) => <form action={configureRbacBinding}><input name="operation" type="hidden" value="remove" /><input name="roleId" type="hidden" value={String(row.role_id)} /><button className="button button-danger compact" type="submit">Desvincular</button></form> },
       ]} />
     </section>
   </>;

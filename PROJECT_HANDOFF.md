@@ -4,6 +4,12 @@
 > Este é um documento vivo: atualize as seções 27, 31, 39, 40, 41, 42, 46 e 47 ao concluir cada fase.
 > Não inclua tokens, conteúdo da `.env`, dados pessoais de membros ou valores reais de configuração.
 
+> **Estado operacional mais recente (2026-08-22):** Fase 19 validada localmente, ainda não concluída.
+> O deployment Railway foi removido após backup íntegro para impedir duas instâncias, mas upload e
+> redeploy foram recusados pela janela de pico do plano gratuito. Serviço, volume, variáveis e domínio
+> foram preservados; bot remoto offline. Não iniciar com backup local antigo nem marcar a fase como
+> concluída antes de publicar v23, reconciliar identidades e validar Discord/API/site ao vivo.
+
 ## 1. Resumo Executivo
 
 CHOQUE - BGR é um bot de gestão de uma corporação em um servidor Discord. O sistema ativo é um

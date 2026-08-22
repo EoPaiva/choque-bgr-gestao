@@ -9,10 +9,18 @@ import discord
 
 from .audit import AuditService
 from .database import Database
-from .rank_sync import RankSyncService
+from .rank_sync import RankSyncResult, RankSyncService
 from .time_utils import utc_now_ms
 
 LOGGER = logging.getLogger(__name__)
+
+
+def _optional_actor_id(value: object) -> int | None:
+    return int(value) if value is not None else None
+
+
+def _audit_correlation_id(base: object, suffix: str) -> str:
+    return f"{base}:audit:{suffix}"
 
 
 class WebActionWorker:
@@ -30,6 +38,7 @@ class WebActionWorker:
         self._task: asyncio.Task[None] | None = None
         self._last_registry_refresh = 0
         self._last_stale_scan = 0
+        self._recovered_inflight = False
 
     def start(self) -> None:
         if not self._task or self._task.done():
@@ -45,6 +54,9 @@ class WebActionWorker:
     async def _run(self) -> None:
         while True:
             try:
+                if not self._recovered_inflight:
+                    await self._recover_inflight_actions()
+                    self._recovered_inflight = True
                 if utc_now_ms() - self._last_registry_refresh >= 300_000:
                     await self.refresh_discord_registry()
                     self._last_registry_refresh = utc_now_ms()
@@ -54,6 +66,29 @@ class WebActionWorker:
                 LOGGER.exception("Falha no worker de ações do Command Center")
                 processed = 0
             await asyncio.sleep(2 if processed else 10)
+
+    async def _recover_inflight_actions(self) -> None:
+        """Make work claimed by a terminated single instance retryable."""
+        now = utc_now_ms()
+        async with self.database.transaction() as connection:
+            await connection.execute(
+                """
+                UPDATE web_action_outbox
+                SET status='FAILED', available_at=?,
+                    last_error='Recuperado após reinício do worker'
+                WHERE status='PROCESSING'
+                """,
+                (now,),
+            )
+            await connection.execute(
+                """
+                UPDATE identity_reconciliation_jobs
+                SET status='FAILED', completed_at=?,
+                    last_error='Recuperado após reinício do worker'
+                WHERE status='PROCESSING'
+                """,
+                (now,),
+            )
 
     async def refresh_discord_registry(self) -> int:
         now = utc_now_ms()
@@ -133,7 +168,8 @@ class WebActionWorker:
             if not claimed:
                 continue
             try:
-                await self._dispatch(row)
+                result = await self._dispatch(row)
+                await self._complete_action(row, result)
             except Exception as exc:
                 await self.database.execute(
                     """
@@ -148,27 +184,82 @@ class WebActionWorker:
                             int(row["guild_id"]),
                             int(row["target_discord_id"]),
                             success=False,
-                            actor_id=int(row["requested_by"]),
+                            actor_id=_optional_actor_id(row["requested_by"]),
                             error=str(exc),
+                            correlation_id=str(row["correlation_id"]),
                         )
                     await self.audit.record(
                         int(row["guild_id"]),
                         "DISCORD_SYNC_FAILED",
-                        actor_id=int(row["requested_by"]),
-                        target_id=int(row["target_discord_id"]),
-                        after={"action_id": int(row["id"]), "attempt": int(row["attempts"]) + 1},
+                        actor_id=_optional_actor_id(row["requested_by"]),
+                        target_id=(
+                            int(row["target_discord_id"])
+                            if row["target_discord_id"] is not None
+                            else None
+                        ),
+                        after={
+                            "action_id": int(row["id"]),
+                            "attempt": int(row["attempts"]) + 1,
+                            "operation_correlation_id": str(row["correlation_id"]),
+                        },
+                        correlation_id=_audit_correlation_id(
+                            row["correlation_id"],
+                            f"outbox-failed-{row['id']}-{int(row['attempts']) + 1}",
+                        ),
                     )
                 LOGGER.warning("Ação web %s falhou: %s", row["id"], exc)
             else:
-                await self.database.execute(
-                    """
-                    UPDATE web_action_outbox SET status='COMPLETED', attempts=attempts+1,
-                        processed_at=?, last_error=NULL WHERE id=? AND status='PROCESSING'
-                    """,
-                    (utc_now_ms(), row["id"]),
-                )
                 processed += 1
         return processed
+
+    async def _complete_action(self, row, result: RankSyncResult | None) -> None:
+        if str(row["action_type"]) != "IDENTITY_SYNC":
+            await self.database.execute(
+                """
+                UPDATE web_action_outbox SET status='COMPLETED', attempts=attempts+1,
+                    processed_at=?, last_error=NULL WHERE id=? AND status='PROCESSING'
+                """,
+                (utc_now_ms(), row["id"]),
+            )
+            return
+
+        audit_correlation_id = _audit_correlation_id(
+            row["correlation_id"], f"outbox-completed-{row['id']}"
+        )
+        after: dict[str, object] = {
+            "action_id": int(row["id"]),
+            "action_type": "IDENTITY_SYNC",
+            "operation_correlation_id": str(row["correlation_id"]),
+        }
+        if result and result.identity_sync_status:
+            after["identity_sync_status"] = result.identity_sync_status
+        async with self.database.transaction() as connection:
+            cursor = await connection.execute(
+                """
+                UPDATE web_action_outbox SET status='COMPLETED', attempts=attempts+1,
+                    processed_at=?, last_error=NULL WHERE id=? AND status='PROCESSING'
+                """,
+                (utc_now_ms(), row["id"]),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Ação de identidade perdeu a posse antes da conclusão")
+            cursor = await connection.execute(
+                "SELECT action FROM audit_logs WHERE correlation_id=?",
+                (audit_correlation_id,),
+            )
+            existing_audit = await cursor.fetchone()
+            if existing_audit is None:
+                await self.audit.record(
+                    int(row["guild_id"]),
+                    "DISCORD_IDENTITY_SYNC_COMPLETED",
+                    actor_id=_optional_actor_id(row["requested_by"]),
+                    target_id=int(row["target_discord_id"]),
+                    after=after,
+                    correlation_id=audit_correlation_id,
+                    connection=connection,
+                )
+            elif str(existing_audit["action"]) != "DISCORD_IDENTITY_SYNC_COMPLETED":
+                raise RuntimeError("Correlação do outbox já pertence a outra auditoria")
 
     async def _claim(self, action_id: int) -> bool:
         async with self.database.transaction() as connection:
@@ -181,48 +272,105 @@ class WebActionWorker:
             )
             return cursor.rowcount == 1
 
-    async def _dispatch(self, row) -> None:
-        if row["action_type"] not in {"RANK_SYNC", "MEMBER_SYNC"}:
+    async def _dispatch(self, row) -> RankSyncResult | None:
+        action_type = str(row["action_type"])
+        supported = {
+            "RANK_SYNC",
+            "MEMBER_SYNC",
+            "IDENTITY_SYNC",
+            "IDENTITY_RECONCILE_BULK",
+        }
+        if action_type not in supported:
             raise ValueError(f"Ação web não suportada: {row['action_type']}")
         guild = self.bot.get_guild(int(row["guild_id"]))
         if not guild:
             raise RuntimeError("Guild indisponível no Discord")
+        try:
+            payload = json.loads(row["payload_json"] or "{}")
+        except json.JSONDecodeError as exc:
+            raise ValueError("Payload da ação web é inválido") from exc
+        if action_type == "IDENTITY_RECONCILE_BULK":
+            job_id = int(payload.get("job_id") or 0)
+            if job_id <= 0:
+                raise ValueError("Job de reconciliação ausente no payload")
+            summary = await self.rank_sync.process_reconciliation_job(
+                job_id,
+                guild,
+                source=str(payload.get("source") or "COMMAND_CENTER_WEB"),
+                correlation_id=str(row["correlation_id"]),
+            )
+            if summary.failed:
+                raise RuntimeError(f"Reconciliação {job_id} terminou com {summary.failed} falha(s)")
+            return None
+
+        if row["target_discord_id"] is None:
+            raise ValueError("Ação individual sem membro de destino")
         target_id = int(row["target_discord_id"])
         member = guild.get_member(target_id)
         if not member:
             try:
                 member = await guild.fetch_member(target_id)
+            except discord.NotFound:
+                if action_type != "IDENTITY_SYNC":
+                    raise RuntimeError("Membro indisponível no Discord") from None
+                result = await self.rank_sync.mark_discord_absent(
+                    int(row["guild_id"]),
+                    target_id,
+                    source=str(payload.get("source") or "COMMAND_CENTER_WEB"),
+                    actor_id=_optional_actor_id(row["requested_by"]),
+                    correlation_id=str(row["correlation_id"]),
+                )
+                if not result.registered:
+                    raise RuntimeError("Membro não cadastrado") from None
+                return result
             except discord.DiscordException as exc:
                 raise RuntimeError("Membro indisponível no Discord") from exc
-        result = await self.rank_sync.sync_to_member(
-            member,
-            source="COMMAND_CENTER_WEB",
-            actor_id=int(row["requested_by"]),
-            ensure_member_role=row["action_type"] == "MEMBER_SYNC",
-            explicit_remove_role_ids=await self._registration_remove_roles(
-                int(row["guild_id"]), row["action_type"]
-            ),
-        )
+        if action_type == "IDENTITY_SYNC":
+            result = await self.rank_sync.sync_from_member(
+                member,
+                source=str(payload.get("source") or "COMMAND_CENTER_WEB"),
+                actor_id=_optional_actor_id(row["requested_by"]),
+                correlation_id=str(row["correlation_id"]),
+            )
+        else:
+            result = await self.rank_sync.sync_to_member(
+                member,
+                source=str(payload.get("source") or "COMMAND_CENTER_WEB"),
+                actor_id=_optional_actor_id(row["requested_by"]),
+                ensure_member_role=action_type == "MEMBER_SYNC",
+                explicit_remove_role_ids=await self._registration_remove_roles(
+                    int(row["guild_id"]), action_type
+                ),
+                correlation_id=str(row["correlation_id"]),
+            )
         if result.warning:
             raise RuntimeError(result.warning)
-        await self.audit.record(
-            int(row["guild_id"]),
-            "DISCORD_SYNC_COMPLETED",
-            actor_id=int(row["requested_by"]),
-            target_id=target_id,
-            after={"action_id": int(row["id"]), "action_type": row["action_type"]},
-        )
-        if row["action_type"] == "MEMBER_SYNC":
+        if action_type != "IDENTITY_SYNC":
+            await self.audit.record(
+                int(row["guild_id"]),
+                "DISCORD_SYNC_COMPLETED",
+                actor_id=_optional_actor_id(row["requested_by"]),
+                target_id=target_id,
+                after={
+                    "action_id": int(row["id"]),
+                    "action_type": action_type,
+                    "operation_correlation_id": str(row["correlation_id"]),
+                },
+                correlation_id=_audit_correlation_id(
+                    row["correlation_id"], f"discord-sync-completed-{row['id']}"
+                ),
+            )
+        if action_type == "MEMBER_SYNC":
             await self._mark_registration_sync(
                 int(row["guild_id"]),
                 target_id,
                 success=True,
-                actor_id=int(row["requested_by"]),
+                actor_id=_optional_actor_id(row["requested_by"]),
+                correlation_id=str(row["correlation_id"]),
             )
+        return result
 
-    async def _registration_remove_roles(
-        self, guild_id: int, action_type: str
-    ) -> set[int]:
+    async def _registration_remove_roles(self, guild_id: int, action_type: str) -> set[int]:
         if action_type != "MEMBER_SYNC" or not self.audit.settings:
             return set()
         role_id = await self.audit.settings.get(guild_id, "unregistered_role_id")
@@ -234,8 +382,9 @@ class WebActionWorker:
         discord_id: int,
         *,
         success: bool,
-        actor_id: int,
+        actor_id: int | None,
         error: str | None = None,
+        correlation_id: str,
     ) -> None:
         record = await self.database.fetchone(
             """
@@ -306,6 +455,10 @@ class WebActionWorker:
                 },
                 reason=error,
                 connection=connection,
+                correlation_id=_audit_correlation_id(
+                    correlation_id,
+                    f"registration-{event.lower()}-{record['id']}-v{int(record['version']) + 1}",
+                ),
             )
 
     async def process_recruitment_pending(self, limit: int = 10) -> int:
@@ -483,7 +636,9 @@ class WebActionWorker:
                     embed=self._recruitment_embed(
                         title,
                         application,
-                        str(application["candidate_message"] or "Consulte seu protocolo no portal."),
+                        str(
+                            application["candidate_message"] or "Consulte seu protocolo no portal."
+                        ),
                         approved=approved,
                     )
                 )
@@ -495,9 +650,7 @@ class WebActionWorker:
         }:
             approved = "APPROVED" in event_type
             setting_key = (
-                "recruitment_approved_channel_id"
-                if approved
-                else "recruitment_rejected_channel_id"
+                "recruitment_approved_channel_id" if approved else "recruitment_rejected_channel_id"
             )
             channel_id = await self.audit.settings.get(int(row["guild_id"]), setting_key)
             if not channel_id:

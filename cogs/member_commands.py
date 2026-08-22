@@ -131,6 +131,22 @@ class RegistrationModal(discord.ui.Modal, title="Portaria Digital • Identifica
                 mta_nick=str(self.mta_nick),
                 bgr_id=str(self.character_id),
             )
+            notification_pending = False
+            if record["status"] in {"PENDING", "REQUIRES_REVIEW"}:
+                gate_cog = bot.get_cog("RegistrationGateSystem")
+                if gate_cog and hasattr(gate_cog, "publish_registration_for_review"):
+                    try:
+                        await gate_cog.publish_registration_for_review(interaction.guild, record)
+                        record = await bot.services.registration_gate.status(
+                            interaction.guild.id, interaction.user.id
+                        )
+                    except Exception:
+                        notification_pending = True
+                        LOGGER.exception(
+                            "Falha ao publicar cadastro da Portaria %s", record["id"]
+                        )
+                else:
+                    notification_pending = True
             if record["status"] == "REGISTERED" and isinstance(
                 interaction.user, discord.Member
             ):
@@ -140,9 +156,17 @@ class RegistrationModal(discord.ui.Modal, title="Portaria Digital • Identifica
                     record = await bot.services.registration_gate.status(
                         interaction.guild.id, interaction.user.id
                     )
-            await interaction.response.send_message(
-                embed=registration_status_embed(bot, interaction.user, record), ephemeral=True
-            )
+            embed = registration_status_embed(bot, interaction.user, record)
+            if notification_pending:
+                embed.add_field(
+                    name="Encaminhamento",
+                    value=(
+                        "Sua solicitação foi salva. O aviso administrativo será reenviado "
+                        "automaticamente pelo sistema."
+                    ),
+                    inline=False,
+                )
+            await interaction.response.send_message(embed=embed, ephemeral=True)
         except Exception as exc:
             from choque.errors import ChoqueError
 

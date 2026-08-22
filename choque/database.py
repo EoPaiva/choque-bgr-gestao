@@ -1940,6 +1940,591 @@ CREATE INDEX ix_ticket_transcripts_history
 ON ticket_transcripts(guild_id, ticket_id, created_at DESC);
 """
 
+MIGRATION_023 = """
+CREATE TABLE access_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(guild_id, code)
+);
+
+CREATE TABLE access_profile_permissions (
+    access_profile_id INTEGER NOT NULL REFERENCES access_profiles(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL,
+    effect TEXT NOT NULL DEFAULT 'GRANT' CHECK (effect IN ('GRANT','DENY')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(access_profile_id, permission)
+);
+
+CREATE TABLE functional_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    code TEXT NOT NULL,
+    name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    access_profile_id INTEGER REFERENCES access_profiles(id) ON DELETE RESTRICT,
+    is_primary_candidate INTEGER NOT NULL DEFAULT 1 CHECK (is_primary_candidate IN (0,1)),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(guild_id, code)
+);
+
+CREATE TABLE functional_position_permissions (
+    position_id INTEGER NOT NULL REFERENCES functional_positions(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL,
+    effect TEXT NOT NULL DEFAULT 'GRANT' CHECK (effect IN ('GRANT','DENY')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(position_id, permission)
+);
+
+CREATE TABLE rank_permissions (
+    rank_id INTEGER NOT NULL REFERENCES ranks(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL,
+    effect TEXT NOT NULL DEFAULT 'GRANT' CHECK (effect IN ('GRANT','DENY')),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(rank_id, permission)
+);
+
+CREATE TABLE discord_role_mappings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    discord_role_id INTEGER NOT NULL,
+    mapping_type TEXT NOT NULL CHECK (
+        mapping_type IN ('RANK','POSITION','QUALIFICATION','SYSTEM','COSMETIC','ACCESS')
+    ),
+    internal_code TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 0,
+    rank_id INTEGER REFERENCES ranks(id) ON DELETE CASCADE,
+    position_id INTEGER REFERENCES functional_positions(id) ON DELETE CASCADE,
+    access_profile_id INTEGER REFERENCES access_profiles(id) ON DELETE RESTRICT,
+    is_primary_position_candidate INTEGER NOT NULL DEFAULT 0
+        CHECK (is_primary_position_candidate IN (0,1)),
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1)),
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    created_by INTEGER,
+    CHECK (
+        (mapping_type='RANK' AND rank_id IS NOT NULL)
+        OR (mapping_type='POSITION' AND position_id IS NOT NULL)
+        OR (mapping_type='ACCESS' AND access_profile_id IS NOT NULL)
+        OR mapping_type IN ('QUALIFICATION','SYSTEM','COSMETIC')
+    ),
+    UNIQUE(guild_id, discord_role_id, mapping_type)
+);
+
+CREATE INDEX ix_discord_role_mappings_lookup
+ON discord_role_mappings(guild_id, discord_role_id, enabled, mapping_type);
+
+CREATE TRIGGER validate_discord_role_mappings_insert
+BEFORE INSERT ON discord_role_mappings
+FOR EACH ROW
+WHEN (
+    NEW.rank_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM ranks r WHERE r.id=NEW.rank_id AND r.guild_id=NEW.guild_id
+    )
+) OR (
+    NEW.position_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM functional_positions p
+        WHERE p.id=NEW.position_id AND p.guild_id=NEW.guild_id
+    )
+) OR (
+    NEW.access_profile_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM access_profiles ap
+        WHERE ap.id=NEW.access_profile_id AND ap.guild_id=NEW.guild_id
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cross-guild discord role mapping');
+END;
+
+CREATE TRIGGER validate_discord_role_mappings_update
+BEFORE UPDATE OF guild_id, rank_id, position_id, access_profile_id
+ON discord_role_mappings
+FOR EACH ROW
+WHEN (
+    NEW.rank_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM ranks r WHERE r.id=NEW.rank_id AND r.guild_id=NEW.guild_id
+    )
+) OR (
+    NEW.position_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM functional_positions p
+        WHERE p.id=NEW.position_id AND p.guild_id=NEW.guild_id
+    )
+) OR (
+    NEW.access_profile_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM access_profiles ap
+        WHERE ap.id=NEW.access_profile_id AND ap.guild_id=NEW.guild_id
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cross-guild discord role mapping');
+END;
+
+CREATE UNIQUE INDEX ux_discord_role_mappings_enabled_rank
+ON discord_role_mappings(guild_id, rank_id)
+WHERE mapping_type='RANK' AND enabled=1 AND rank_id IS NOT NULL;
+
+CREATE TABLE member_positions (
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    position_id INTEGER NOT NULL REFERENCES functional_positions(id) ON DELETE RESTRICT,
+    source_role_id INTEGER NOT NULL,
+    is_primary INTEGER NOT NULL DEFAULT 0 CHECK (is_primary IN (0,1)),
+    assigned_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY(member_id, position_id)
+);
+
+CREATE UNIQUE INDEX ux_member_primary_position
+ON member_positions(member_id)
+WHERE is_primary=1;
+
+CREATE TRIGGER validate_member_positions_insert
+BEFORE INSERT ON member_positions
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM members m
+    JOIN functional_positions p
+      ON p.id=NEW.position_id AND p.guild_id=m.guild_id
+    JOIN discord_role_mappings drm
+      ON drm.guild_id=m.guild_id
+     AND drm.discord_role_id=NEW.source_role_id
+     AND drm.mapping_type='POSITION'
+     AND drm.position_id=NEW.position_id
+    WHERE m.id=NEW.member_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid member position projection');
+END;
+
+CREATE TRIGGER validate_member_positions_update
+BEFORE UPDATE OF member_id, position_id, source_role_id ON member_positions
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM members m
+    JOIN functional_positions p
+      ON p.id=NEW.position_id AND p.guild_id=m.guild_id
+    JOIN discord_role_mappings drm
+      ON drm.guild_id=m.guild_id
+     AND drm.discord_role_id=NEW.source_role_id
+     AND drm.mapping_type='POSITION'
+     AND drm.position_id=NEW.position_id
+    WHERE m.id=NEW.member_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid member position projection');
+END;
+
+CREATE TABLE member_access_profiles (
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    access_profile_id INTEGER NOT NULL REFERENCES access_profiles(id) ON DELETE RESTRICT,
+    source_mapping_id INTEGER NOT NULL
+        REFERENCES discord_role_mappings(id) ON DELETE CASCADE,
+    source_role_id INTEGER NOT NULL,
+    assigned_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    PRIMARY KEY(member_id, source_mapping_id)
+);
+
+CREATE INDEX ix_member_access_profiles_member
+ON member_access_profiles(member_id, access_profile_id);
+
+CREATE INDEX ix_member_access_profiles_mapping
+ON member_access_profiles(source_mapping_id);
+
+CREATE INDEX ix_member_access_profiles_profile
+ON member_access_profiles(access_profile_id);
+
+CREATE TRIGGER validate_member_access_profiles_insert
+BEFORE INSERT ON member_access_profiles
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM members m
+    JOIN access_profiles ap
+      ON ap.id=NEW.access_profile_id
+     AND ap.guild_id=m.guild_id
+    JOIN discord_role_mappings drm
+      ON drm.id=NEW.source_mapping_id
+     AND drm.guild_id=m.guild_id
+     AND drm.mapping_type='ACCESS'
+     AND drm.access_profile_id=NEW.access_profile_id
+     AND drm.discord_role_id=NEW.source_role_id
+    WHERE m.id=NEW.member_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid member access projection');
+END;
+
+CREATE TRIGGER validate_member_access_profiles_update
+BEFORE UPDATE OF member_id, access_profile_id, source_mapping_id, source_role_id
+ON member_access_profiles
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM members m
+    JOIN access_profiles ap
+      ON ap.id=NEW.access_profile_id
+     AND ap.guild_id=m.guild_id
+    JOIN discord_role_mappings drm
+      ON drm.id=NEW.source_mapping_id
+     AND drm.guild_id=m.guild_id
+     AND drm.mapping_type='ACCESS'
+     AND drm.access_profile_id=NEW.access_profile_id
+     AND drm.discord_role_id=NEW.source_role_id
+    WHERE m.id=NEW.member_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'invalid member access projection');
+END;
+
+CREATE TABLE member_permission_overrides (
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL,
+    effect TEXT NOT NULL CHECK (effect IN ('GRANT','DENY')),
+    reason TEXT NOT NULL,
+    created_by INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY(member_id, permission)
+);
+
+CREATE TABLE member_identity_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE RESTRICT,
+    discord_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    source TEXT NOT NULL,
+    actor_id INTEGER,
+    correlation_id TEXT NOT NULL,
+    before_json TEXT NOT NULL DEFAULT '{}',
+    after_json TEXT NOT NULL DEFAULT '{}',
+    role_ids_json TEXT NOT NULL DEFAULT '[]',
+    authorization_version INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX ix_member_identity_events_timeline
+ON member_identity_events(guild_id, member_id, created_at DESC, id DESC);
+
+CREATE INDEX ix_member_identity_events_correlation
+ON member_identity_events(correlation_id, id);
+
+ALTER TABLE rank_sync_events ADD COLUMN correlation_id TEXT;
+
+CREATE INDEX ix_rank_sync_events_correlation
+ON rank_sync_events(correlation_id, id);
+
+CREATE TRIGGER validate_member_identity_events_insert
+BEFORE INSERT ON member_identity_events
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1 FROM members m
+    WHERE m.id=NEW.member_id
+      AND m.guild_id=NEW.guild_id
+      AND m.discord_id=NEW.discord_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cross-guild identity event');
+END;
+
+CREATE TABLE identity_reconciliation_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    mode TEXT NOT NULL CHECK (mode IN ('PREVIEW','APPLY')),
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+        status IN ('PENDING','PROCESSING','COMPLETED','FAILED')
+    ),
+    requested_by INTEGER NOT NULL,
+    source_job_id INTEGER REFERENCES identity_reconciliation_jobs(id) ON DELETE RESTRICT,
+    correlation_id TEXT NOT NULL UNIQUE,
+    catalog_hash TEXT,
+    total_members INTEGER NOT NULL DEFAULT 0,
+    unchanged_members INTEGER NOT NULL DEFAULT 0,
+    divergent_positions INTEGER NOT NULL DEFAULT 0,
+    divergent_ranks INTEGER NOT NULL DEFAULT 0,
+    review_required INTEGER NOT NULL DEFAULT 0,
+    failed_members INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    started_at INTEGER,
+    completed_at INTEGER,
+    last_error TEXT
+);
+
+CREATE TABLE identity_reconciliation_job_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id INTEGER NOT NULL REFERENCES identity_reconciliation_jobs(id) ON DELETE CASCADE,
+    member_id INTEGER NOT NULL REFERENCES members(id) ON DELETE RESTRICT,
+    discord_id INTEGER NOT NULL,
+    result TEXT NOT NULL CHECK (
+        result IN ('UNCHANGED','DIVERGENT','REVIEW_REQUIRED','APPLIED','FAILED')
+    ),
+    before_json TEXT NOT NULL DEFAULT '{}',
+    after_json TEXT NOT NULL DEFAULT '{}',
+    role_ids_json TEXT NOT NULL DEFAULT '[]',
+    roles_hash TEXT,
+    discord_present_snapshot INTEGER NOT NULL DEFAULT 1
+        CHECK (discord_present_snapshot IN (0,1)),
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    UNIQUE(job_id, member_id)
+);
+
+CREATE INDEX ix_identity_reconciliation_jobs_status
+ON identity_reconciliation_jobs(guild_id, status, created_at DESC);
+
+CREATE UNIQUE INDEX ux_identity_reconciliation_apply_source
+ON identity_reconciliation_jobs(source_job_id)
+WHERE mode='APPLY' AND source_job_id IS NOT NULL;
+
+CREATE TRIGGER validate_identity_reconciliation_items_insert
+BEFORE INSERT ON identity_reconciliation_job_items
+FOR EACH ROW
+WHEN NOT EXISTS (
+    SELECT 1
+    FROM identity_reconciliation_jobs j
+    JOIN members m
+      ON m.id=NEW.member_id
+     AND m.guild_id=j.guild_id
+     AND m.discord_id=NEW.discord_id
+    WHERE j.id=NEW.job_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cross-guild reconciliation item');
+END;
+
+ALTER TABLE members ADD COLUMN primary_position_id INTEGER
+    REFERENCES functional_positions(id) ON DELETE SET NULL;
+ALTER TABLE members ADD COLUMN access_profile_id INTEGER
+    REFERENCES access_profiles(id) ON DELETE RESTRICT;
+ALTER TABLE members ADD COLUMN discord_roles_synced_at INTEGER;
+ALTER TABLE members ADD COLUMN authorization_version INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE members ADD COLUMN identity_sync_status TEXT NOT NULL DEFAULT 'PENDING'
+    CHECK (identity_sync_status IN ('PENDING','SYNCED','REVIEW_REQUIRED','ERROR','DISCORD_ABSENT'));
+ALTER TABLE members ADD COLUMN identity_sync_error TEXT;
+ALTER TABLE members ADD COLUMN discord_roles_hash TEXT;
+ALTER TABLE members ADD COLUMN discord_present INTEGER NOT NULL DEFAULT 0
+    CHECK (discord_present IN (0,1));
+ALTER TABLE members ADD COLUMN original_discord_nickname TEXT;
+ALTER TABLE members ADD COLUMN original_nickname_captured INTEGER NOT NULL DEFAULT 0
+    CHECK (original_nickname_captured IN (0,1));
+
+UPDATE members
+SET original_discord_nickname = CASE
+        WHEN EXISTS (
+            SELECT 1 FROM rank_sync_events e
+            WHERE e.guild_id=members.guild_id AND e.discord_id=members.discord_id
+        ) THEN (
+            SELECT e.previous_nickname FROM rank_sync_events e
+            WHERE e.guild_id=members.guild_id AND e.discord_id=members.discord_id
+            ORDER BY e.created_at, e.id LIMIT 1
+        )
+        ELSE discord_nick
+    END,
+    original_nickname_captured = CASE
+        WHEN EXISTS (
+            SELECT 1 FROM rank_sync_events e
+            WHERE e.guild_id=members.guild_id AND e.discord_id=members.discord_id
+        ) OR discord_nick IS NOT NULL THEN 1
+        ELSE 0
+    END;
+
+ALTER TABLE registration_gate_records ADD COLUMN review_channel_id INTEGER;
+ALTER TABLE registration_gate_records ADD COLUMN review_message_id INTEGER;
+ALTER TABLE registration_gate_records ADD COLUMN result_channel_id INTEGER;
+ALTER TABLE registration_gate_records ADD COLUMN result_message_id INTEGER;
+ALTER TABLE registration_gate_records ADD COLUMN delivery_status TEXT NOT NULL DEFAULT 'PENDING'
+    CHECK (delivery_status IN ('PENDING','DELIVERED'));
+
+UPDATE registration_gate_records
+SET delivery_status='DELIVERED'
+WHERE status NOT IN ('PENDING','REQUIRES_REVIEW') AND reviewed_at IS NULL;
+
+CREATE INDEX ix_registration_gate_delivery
+ON registration_gate_records(guild_id, status, delivery_status, submitted_at);
+
+CREATE TRIGGER validate_member_identity_references_update
+BEFORE UPDATE OF primary_position_id, access_profile_id ON members
+FOR EACH ROW
+WHEN (
+    NEW.primary_position_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM functional_positions p
+        WHERE p.id=NEW.primary_position_id AND p.guild_id=NEW.guild_id
+    )
+) OR (
+    NEW.access_profile_id IS NOT NULL
+    AND NOT EXISTS (
+        SELECT 1 FROM access_profiles ap
+        WHERE ap.id=NEW.access_profile_id AND ap.guild_id=NEW.guild_id
+    )
+)
+BEGIN
+    SELECT RAISE(ABORT, 'cross-guild member identity reference');
+END;
+
+INSERT INTO access_profiles(guild_id, code, name, priority, created_at, updated_at)
+SELECT guilds.guild_id, seed.code, seed.name, seed.priority, 0, 0
+FROM (
+    SELECT guild_id FROM members
+    UNION SELECT guild_id FROM ranks
+    UNION SELECT guild_id FROM rbac_bindings
+    UNION SELECT guild_id FROM discord_resource_registry
+    UNION SELECT guild_id FROM guild_settings
+) guilds
+CROSS JOIN (
+    SELECT 'CANDIDATO' AS code, 'Candidato' AS name, 10 AS priority
+    UNION ALL SELECT 'RECRUTA', 'Recruta', 20
+    UNION ALL SELECT 'MEMBRO', 'Membro', 30
+    UNION ALL SELECT 'GRADUADO', 'Graduado', 40
+    UNION ALL SELECT 'INSTRUTOR', 'Instrutor', 45
+    UNION ALL SELECT 'SUPERVISOR', 'Supervisor', 50
+    UNION ALL SELECT 'COMANDO', 'Comando', 70
+    UNION ALL SELECT 'ALTO_COMANDO', 'Alto Comando', 90
+    UNION ALL SELECT 'ADMINISTRADOR', 'Administrador técnico', 100
+) seed;
+
+INSERT INTO discord_role_mappings(
+    guild_id, discord_role_id, mapping_type, internal_code, display_name,
+    priority, rank_id, enabled, created_at, updated_at
+)
+SELECT guild_id, discord_role_id, 'RANK', 'RANK_' || id, name,
+       level, id, active, created_at, created_at
+FROM ranks
+WHERE discord_role_id IS NOT NULL;
+
+INSERT INTO discord_role_mappings(
+    guild_id, discord_role_id, mapping_type, internal_code, display_name,
+    priority, access_profile_id, enabled, created_at, updated_at, created_by
+)
+SELECT b.guild_id, b.role_id, 'ACCESS', 'ACCESS_ROLE_' || b.role_id,
+       COALESCE(rr.name, 'Cargo ' || b.role_id), ap.priority,
+       ap.id, 1, b.created_at, b.created_at, b.created_by
+FROM rbac_bindings b
+JOIN access_profiles ap ON ap.guild_id=b.guild_id AND ap.code=b.profile
+LEFT JOIN discord_resource_registry rr
+  ON rr.guild_id=b.guild_id AND rr.resource_id=b.role_id AND rr.resource_type='ROLE';
+
+INSERT INTO functional_positions(
+    guild_id, code, name, priority, access_profile_id,
+    is_primary_candidate, enabled, created_at, updated_at
+)
+SELECT guild_roles.guild_id, seed.code, seed.name, seed.priority, ap.id,
+       seed.primary_candidate, 1, 0, 0
+FROM (
+    SELECT 1146622063004635306 AS role_id, 'COMMANDER_GENERAL' AS code,
+           'Comandante Geral' AS name, 1000 AS priority, 'ALTO_COMANDO' AS profile,
+           1 AS primary_candidate
+    UNION ALL SELECT 1146622062987841555, 'COMMANDER', 'Comandante', 950, 'COMANDO', 1
+    UNION ALL SELECT 1146622062987841554, 'DEPUTY_COMMANDER', 'Sub Comandante', 900, 'COMANDO', 1
+    UNION ALL SELECT 1146632112787693670, 'HIGH_COMMAND_STAFF', 'Alto Comando', 850, 'ALTO_COMANDO', 1
+    UNION ALL SELECT 1162996505678991360, 'INTERNAL_AFFAIRS', 'Corregedoria', 700, 'COMANDO', 1
+    UNION ALL SELECT 1146622062924943470, 'RECRUITMENT_LEAD', 'Responsável pelo Recrutamento', 600, 'INSTRUTOR', 1
+    UNION ALL SELECT 1147302660442161243, 'RECRUITER', 'Recrutador', 500, 'INSTRUTOR', 1
+    UNION ALL SELECT 1162975230453616740, 'INSTRUCTOR', 'Instrutor', 500, 'INSTRUTOR', 1
+    UNION ALL SELECT 1146622062924943461, 'MEMBER', 'Membro CHOQUE', 100, 'MEMBRO', 1
+) seed
+JOIN (
+    SELECT guild_id, role_id FROM rbac_bindings
+    UNION
+    SELECT guild_id, resource_id AS role_id
+    FROM discord_resource_registry
+    WHERE resource_type='ROLE'
+    UNION
+    SELECT guild_id, discord_role_id AS role_id
+    FROM ranks
+    WHERE discord_role_id IS NOT NULL
+) guild_roles ON guild_roles.role_id=seed.role_id
+JOIN access_profiles ap
+  ON ap.guild_id=guild_roles.guild_id AND ap.code=seed.profile;
+
+INSERT INTO discord_role_mappings(
+    guild_id, discord_role_id, mapping_type, internal_code, display_name,
+    priority, position_id, access_profile_id, is_primary_position_candidate,
+    enabled, created_at, updated_at
+)
+SELECT p.guild_id, seed.role_id, 'POSITION', p.code, p.name, p.priority,
+       p.id, p.access_profile_id, p.is_primary_candidate, 1, p.created_at, p.updated_at
+FROM (
+    SELECT 1146622063004635306 AS role_id, 'COMMANDER_GENERAL' AS code
+    UNION ALL SELECT 1146622062987841555, 'COMMANDER'
+    UNION ALL SELECT 1146622062987841554, 'DEPUTY_COMMANDER'
+    UNION ALL SELECT 1146632112787693670, 'HIGH_COMMAND_STAFF'
+    UNION ALL SELECT 1162996505678991360, 'INTERNAL_AFFAIRS'
+    UNION ALL SELECT 1146622062924943470, 'RECRUITMENT_LEAD'
+    UNION ALL SELECT 1147302660442161243, 'RECRUITER'
+    UNION ALL SELECT 1162975230453616740, 'INSTRUCTOR'
+    UNION ALL SELECT 1146622062924943461, 'MEMBER'
+) seed
+JOIN functional_positions p ON p.code=seed.code;
+
+UPDATE members
+SET access_profile_id = (
+    SELECT ap.id FROM access_profiles ap
+    WHERE ap.guild_id=members.guild_id
+      AND ap.code='MEMBRO'
+);
+
+ALTER TABLE web_action_outbox RENAME TO web_action_outbox_v16;
+DROP INDEX IF EXISTS ix_web_action_outbox_delivery;
+
+CREATE TABLE web_action_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    action_type TEXT NOT NULL CHECK (
+        action_type IN (
+            'RANK_SYNC','MEMBER_SYNC','PANEL_REFRESH',
+            'IDENTITY_SYNC','IDENTITY_RECONCILE_BULK'
+        )
+    ),
+    target_discord_id INTEGER,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    requested_by INTEGER NOT NULL,
+    correlation_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'PENDING' CHECK (
+        status IN ('PENDING','PROCESSING','COMPLETED','FAILED')
+    ),
+    attempts INTEGER NOT NULL DEFAULT 0,
+    available_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    processed_at INTEGER,
+    last_error TEXT
+);
+
+INSERT INTO web_action_outbox(
+    id, guild_id, action_type, target_discord_id, payload_json,
+    requested_by, correlation_id, status, attempts, available_at,
+    created_at, processed_at, last_error
+)
+SELECT id, guild_id, action_type, target_discord_id, payload_json,
+       requested_by, correlation_id, status, attempts, available_at,
+       created_at, processed_at, last_error
+FROM web_action_outbox_v16;
+
+DROP TABLE web_action_outbox_v16;
+
+CREATE INDEX ix_web_action_outbox_delivery
+ON web_action_outbox(status, available_at, created_at);
+"""
+
 MIGRATIONS = (
     (1, MIGRATION_001),
     (2, MIGRATION_002),
@@ -1963,6 +2548,7 @@ MIGRATIONS = (
     (20, MIGRATION_020),
     (21, MIGRATION_021),
     (22, MIGRATION_022),
+    (23, MIGRATION_023),
 )
 
 

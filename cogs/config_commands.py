@@ -9,6 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from choque.errors import PermissionDenied, ValidationError
+from choque.identity_queue import enqueue_identity_reconciliation
 from choque.models import RbacProfile
 from choque.time_utils import utc_now_ms
 from cogs.config_ui import ConfigurationMenuView, build_configuration_status
@@ -152,28 +153,42 @@ class ConfigurationCommands(commands.Cog):
         self,
         interaction: discord.Interaction,
         cargo: discord.Role,
-        perfil: Literal["MEMBRO", "GRADUADO", "INSTRUTOR", "COMANDO", "ADMINISTRADOR"],
+        perfil: Literal[
+            "CANDIDATO",
+            "RECRUTA",
+            "MEMBRO",
+            "GRADUADO",
+            "INSTRUTOR",
+            "SUPERVISOR",
+            "COMANDO",
+            "ALTO_COMANDO",
+            "ADMINISTRADOR",
+        ],
     ) -> None:
         actor = await self._require(interaction)
         profile = RbacProfile(perfil)
         async with self.services.database.transaction() as connection:
-            await connection.execute(
-                """
-                INSERT INTO rbac_bindings(guild_id, role_id, profile, created_at, created_by)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, role_id) DO UPDATE SET profile=excluded.profile,
-                    created_at=excluded.created_at, created_by=excluded.created_by
-                """,
-                (actor.guild.id, cargo.id, profile.value, utc_now_ms(), actor.id),
+            reconciliation = await self.services.settings.bind_role(
+                actor.guild.id,
+                cargo.id,
+                profile,
+                actor.id,
+                "LEGACY_DISCORD_COMMAND_RBAC_CHANGED",
+                connection=connection,
             )
             await self.services.audit.record(
                 actor.guild.id,
                 "RBAC_ROLE_BOUND",
                 actor_id=actor.id,
                 target_id=cargo.id,
-                after={"role_id": cargo.id, "profile": profile.value},
+                after={
+                    "role_id": cargo.id,
+                    "profile": profile.value,
+                    "reconciliation_job_id": reconciliation["job_id"],
+                },
                 connection=connection,
             )
+        await self.services.permissions.invalidate(actor.guild.id)
         await interaction.response.send_message(
             f"{cargo.mention} vinculado a `{profile.value}`.", ephemeral=True
         )
@@ -182,9 +197,12 @@ class ConfigurationCommands(commands.Cog):
     async def role_remove(self, interaction: discord.Interaction, cargo: discord.Role) -> None:
         actor = await self._require(interaction)
         async with self.services.database.transaction() as connection:
-            await connection.execute(
-                "DELETE FROM rbac_bindings WHERE guild_id=? AND role_id=?",
-                (actor.guild.id, cargo.id),
+            reconciliation = await self.services.settings.unbind_role(
+                actor.guild.id,
+                cargo.id,
+                actor.id,
+                "LEGACY_DISCORD_COMMAND_RBAC_REMOVED",
+                connection=connection,
             )
             await self.services.audit.record(
                 actor.guild.id,
@@ -192,15 +210,23 @@ class ConfigurationCommands(commands.Cog):
                 actor_id=actor.id,
                 target_id=cargo.id,
                 before={"role_id": cargo.id},
+                after={"reconciliation_job_id": reconciliation["job_id"]},
                 connection=connection,
             )
+        await self.services.permissions.invalidate(actor.guild.id)
         await interaction.response.send_message("Vínculo removido.", ephemeral=True)
 
     @role_group.command(name="listar", description="Lista os vínculos RBAC.")
     async def role_list(self, interaction: discord.Interaction) -> None:
         actor = await self._require(interaction)
         rows = await self.services.database.fetchall(
-            "SELECT role_id, profile FROM rbac_bindings WHERE guild_id=? ORDER BY profile",
+            """
+            SELECT drm.discord_role_id AS role_id, ap.code AS profile
+            FROM discord_role_mappings drm
+            JOIN access_profiles ap ON ap.id=drm.access_profile_id
+            WHERE drm.guild_id=? AND drm.mapping_type='ACCESS' AND drm.enabled=1
+            ORDER BY ap.priority, drm.discord_role_id
+            """,
             (actor.guild.id,),
         )
         text = "\n".join(f"• <@&{row['role_id']}> → `{row['profile']}`" for row in rows)
@@ -275,21 +301,40 @@ class ConfigurationCommands(commands.Cog):
             before = await cursor.fetchone()
             await connection.execute(
                 """
-                INSERT INTO ranks(guild_id, name, prefix, level, discord_role_id, rbac_profile, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO ranks(guild_id, name, prefix, level, rbac_profile, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(guild_id, level) DO UPDATE SET name=excluded.name,
-                    prefix=excluded.prefix, discord_role_id=excluded.discord_role_id,
-                    rbac_profile=excluded.rbac_profile, active=1
+                    prefix=excluded.prefix, rbac_profile=excluded.rbac_profile, active=1
                 """,
                 (
                     actor.guild.id,
                     nome.strip(),
                     prefixo.strip(),
                     int(nivel),
-                    cargo.id if cargo else None,
                     perfil,
                     utc_now_ms(),
                 ),
+            )
+            saved_cursor = await connection.execute(
+                "SELECT id FROM ranks WHERE guild_id=? AND level=?",
+                (actor.guild.id, int(nivel)),
+            )
+            saved_rank = await saved_cursor.fetchone()
+            assert saved_rank is not None
+            await self.services.settings.set_rank_role_mapping(
+                actor.guild.id,
+                int(saved_rank["id"]),
+                cargo.id if cargo else None,
+                actor.id,
+                enabled=True,
+                connection=connection,
+            )
+            reconciliation = await enqueue_identity_reconciliation(
+                connection,
+                guild_id=actor.guild.id,
+                requested_by=actor.id,
+                mode="APPLY",
+                source="RANK_MAPPING_CHANGED",
             )
             await self.services.audit.record(
                 actor.guild.id,
@@ -297,7 +342,14 @@ class ConfigurationCommands(commands.Cog):
                 actor_id=actor.id,
                 target_id=cargo.id if cargo else None,
                 before=dict(before) if before else None,
-                after={"level": int(nivel), "name": nome, "prefix": prefixo, "profile": perfil},
+                after={
+                    "level": int(nivel),
+                    "name": nome,
+                    "prefix": prefixo,
+                    "profile": perfil,
+                    "role_id": cargo.id if cargo else None,
+                    "reconciliation_job_id": reconciliation["job_id"],
+                },
                 connection=connection,
             )
         await interaction.response.send_message(
@@ -310,15 +362,41 @@ class ConfigurationCommands(commands.Cog):
     ) -> None:
         actor = await self._require(interaction)
         async with self.services.database.transaction() as connection:
+            rank_cursor = await connection.execute(
+                "SELECT id, discord_role_id FROM ranks WHERE guild_id=? AND level=?",
+                (actor.guild.id, int(nivel)),
+            )
+            rank = await rank_cursor.fetchone()
+            if rank is None:
+                raise ValidationError("Patente não encontrada nesse nível.")
             await connection.execute(
                 "UPDATE ranks SET active=0 WHERE guild_id=? AND level=?",
                 (actor.guild.id, int(nivel)),
+            )
+            await self.services.settings.set_rank_role_mapping(
+                actor.guild.id,
+                int(rank["id"]),
+                int(rank["discord_role_id"]) if rank["discord_role_id"] is not None else None,
+                actor.id,
+                enabled=False,
+                connection=connection,
+            )
+            reconciliation = await enqueue_identity_reconciliation(
+                connection,
+                guild_id=actor.guild.id,
+                requested_by=actor.id,
+                mode="APPLY",
+                source="RANK_MAPPING_DISABLED",
             )
             await self.services.audit.record(
                 actor.guild.id,
                 "RANK_DEACTIVATED",
                 actor_id=actor.id,
-                after={"level": int(nivel), "active": False},
+                after={
+                    "level": int(nivel),
+                    "active": False,
+                    "reconciliation_job_id": reconciliation["job_id"],
+                },
                 connection=connection,
             )
         await interaction.response.send_message("Patente desativada.", ephemeral=True)

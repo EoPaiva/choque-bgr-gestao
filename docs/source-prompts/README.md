@@ -1,7 +1,7 @@
 # Fontes originais preservadas
 
-Esta pasta contém quatorze prompts longos enviados durante o projeto. Os doze primeiros foram
-preservados byte a byte; os dois mais recentes foram normalizados para UTF-8/LF pelo mecanismo de
+Esta pasta contém quinze prompts longos enviados durante o projeto. Os doze primeiros foram
+preservados byte a byte; os três mais recentes foram normalizados para UTF-8/LF pelo mecanismo de
 patch, sem alterar o conteúdo textual. Ela existe
 para impedir que regras sejam perdidas quando a conversa for compactada ou encerrada. Os arquivos
 são fonte de requisitos, não prova de implementação. O estado real continua documentado em
@@ -25,3 +25,4 @@ Nenhum token ou endereço de e-mail foi encontrado nessas fontes antes da cópia
 | `12-recruitment-ai-analyst-original.md` | `A0AF130BE5D3FBC513F303F8D4A4A98919E8AD182432EA1DD499FC739904B5FE` |
 | `13-patrol-commander-original.md` | `B6552F54FF06B8DB9DDCA1B3CECDD0650BE9B6451BBE79CDE7CBC806C728EE48` |
 | `14-registration-gate-original.md` | `A5082CC94F07A360DDA32E9AB84D143223D459CBF8EFCB8D890A44F1570E7AFE` |
+| `15-discord-role-access-sync-original.md` | `474E97E28C350105594221BBE4A8CABDA33D2E75AC74377D3FA07B75D0A5E426` |

@@ -10,7 +10,8 @@ como concluído aquilo que apenas entrou na fila. A ordem operacional oficial es
 
 - 56 mensagens de usuário já materializadas na tarefa foram revisadas.
 - 12 follow-ups que ainda estavam na fila visual do Codex foram recuperados pelo texto integral.
-- 12 prompts longos foram preservados byte a byte em `docs/source-prompts/`.
+- 15 prompts longos foram arquivados integralmente em `docs/source-prompts/`: os 12 primeiros foram
+  preservados byte a byte e os três mais recentes normalizados para UTF-8/LF sem alteração textual.
 - 6 capturas ligadas aos follow-ups foram inspecionadas; elas servem apenas como evidência visual e
   não foram copiadas para o repositório por conterem interface e identificação do servidor.
 - Pedidos como “prossiga”, “qual a próxima fase” e testes de conectores foram classificados como
@@ -74,6 +75,7 @@ para a decisão arquitetural do Programa Web.
 | Mapeamento e remodelação do Discord | IMPLEMENTADO, incluindo migração final dos nomes por ID | `docs/DISCORD_LAYOUT_MAP.md`, `docs/DISCORD_LAYOUT_REDESIGN_SPEC.md` |
 | Padrão obrigatório de nomes | IMPLEMENTADO; `U+00B7` validado e aplicado, `U+30FB` é fallback | `docs/CHANNEL_NAMING_STANDARD.md`, `source-prompts/08-*` |
 | RankSync de cargo/patente/nickname | IMPLEMENTADO; rollout real com uma ressalva de hierarquia externa | `docs/RANK_SYNC_SPEC.md`, `source-prompts/03-*` |
+| Sincronização Discord, identidade funcional e RBAC convergente | EM EXECUÇÃO na Fase 19; complementa RankSync e PermissionService sem duplicá-los | `docs/DISCORD_IDENTITY_RBAC_SYNC_SPEC.md`, `source-prompts/15-*` |
 | Tempo mínimo em patrulha | IMPLEMENTADO e validado local/ao vivo na Fase 14 | `docs/MINIMUM_PATROL_TIME_SPEC.md`, `source-prompts/04-*` |
 | Operações Inteligentes/Central de Patrulha | IMPLEMENTADO e validado na Fase 15 | `docs/INTELLIGENT_OPERATIONS_EXPANSION_SPEC.md`, `source-prompts/06-*` |
 | Layout de referência externo adaptado às funções CHOQUE | REFERÊNCIA, não cópia literal | `source-prompts/05-*`, `docs/DISCORD_LAYOUT_REDESIGN_SPEC.md` |
@@ -93,6 +95,8 @@ para a decisão arquitetural do Programa Web.
 | Permissões de visitantes por registry | IMPLEMENTADO e validado com conta real sem cargos | `choque/visitor_access.py`, `scripts/enforce_visitor_permissions.py` |
 | Sala privada por ticket e arquivo | IMPLEMENTADO e validado pela API Discord | `choque/tickets.py`, `cogs/ticket_commands.py`, `scripts/validate_live_ticket_rooms.py` |
 | Arquivo de cadastros analisados | IMPLEMENTADO e validado no registry/DB/API | `choque/members.py`, `cogs/member_commands.py`, `scripts/validate_live_application_archive.py` |
+| Encaminhamento da Portaria para recrutador/Comando | IMPLEMENTADO localmente na migration v23; rollout real pendente | `choque/registration_gate.py`, `cogs/registration_gate_system.py`, `cogs/member_commands.py` |
+| Restaurar apelido anterior no desligamento | IMPLEMENTADO localmente na migration v23; rollout real pendente | `choque/rank_sync.py`, `cogs/member_sync.py`, `cogs/personnel_commands.py` |
 | Lote visual cadastro/ponto/medalhas/parcerias | IMPLEMENTADO e validado pela API | `cogs/member_commands.py`, `cogs/shift_commands.py`, `cogs/medals_system.py`, `cogs/ticket_commands.py` |
 
 ## Regras transversais da fila

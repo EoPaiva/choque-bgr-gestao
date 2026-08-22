@@ -15,6 +15,7 @@ import {
   Inbox,
   LogOut,
   Menu,
+  Network,
   Radio,
   ScrollText,
   Settings,
@@ -23,27 +24,39 @@ import {
   Siren,
   SlidersHorizontal,
   TicketCheck,
+  UserRound,
   Users,
   X,
 } from "lucide-react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 
 import { logout } from "@/app/login/actions";
-import { can, type AccessContext } from "@/lib/access";
+import {
+  accessFingerprint,
+  can,
+  canAccessPath,
+  canAny,
+  normalizeAccessContext,
+  type AccessContext,
+} from "@/lib/access";
 
 type NavigationItem = {
   href: string;
   label: string;
   icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
   permission?: string;
+  permissions?: readonly string[];
 };
 
 const groups: { label: string; items: NavigationItem[] }[] = [
   {
     label: "VISÃO GERAL",
-    items: [{ href: "/dashboard", label: "Centro de Comando", icon: Gauge }],
+    items: [
+      { href: "/dashboard", label: "Centro de Comando", icon: Gauge },
+      { href: "/profile", label: "Minha identidade", icon: UserRound },
+    ],
   },
   {
     label: "OPERAÇÃO",
@@ -85,6 +98,12 @@ const groups: { label: string; items: NavigationItem[] }[] = [
   {
     label: "SISTEMA",
     items: [
+      {
+        href: "/discord",
+        label: "Discord e identidade",
+        icon: Network,
+        permissions: ["identity.manage", "identity.configure", "identity.reconcile"],
+      },
       { href: "/settings", label: "Configurações", icon: Settings, permission: "settings.manage" },
       { href: "/maintenance", label: "Manutenção", icon: SlidersHorizontal, permission: "maintenance.manage" },
       { href: "/security", label: "Segurança", icon: ShieldAlert, permission: "security.manage" },
@@ -102,7 +121,10 @@ function Sidebar({ context, close }: { context: AccessContext; close?: () => voi
       </div>
       <nav className="sidebar-nav" aria-label="Navegação principal">
         {groups.map((group) => {
-          const items = group.items.filter((item) => !item.permission || can(context, item.permission));
+          const items = group.items.filter((item) => (
+            (!item.permission || can(context, item.permission))
+            && (!item.permissions || canAny(context, item.permissions))
+          ));
           if (!items.length) return null;
           return (
             <section className="nav-group" key={group.label}>
@@ -128,7 +150,8 @@ function Sidebar({ context, close }: { context: AccessContext; close?: () => voi
         })}
       </nav>
       <div className="sidebar-clearance">
-        <span>NÍVEL DE ACESSO</span><strong>{context.profile}</strong>
+        <span>NÍVEL DE ACESSO · V{context.authorization_version}</span>
+        <strong>{context.access.profile_name}</strong>
       </div>
     </>
   );
@@ -136,26 +159,98 @@ function Sidebar({ context, close }: { context: AccessContext; close?: () => voi
 
 export function AppShell({ context, children }: { context: AccessContext; children: React.ReactNode }) {
   const [open, setOpen] = useState(false);
+  const [liveContext, setLiveContext] = useState(context);
+  const [revalidationState, setRevalidationState] = useState<"CURRENT" | "CHECKING" | "DEGRADED">("CURRENT");
+  const [accessRevoked, setAccessRevoked] = useState(false);
+  const contextRef = useRef(context);
+  const requestRunning = useRef(false);
+  const pathname = usePathname();
   const router = useRouter();
+
   useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState === "visible" && navigator.onLine) router.refresh();
+    let disposed = false;
+    const controllers = new Set<AbortController>();
+
+    const refreshAccess = async () => {
+      if (
+        disposed
+        || requestRunning.current
+        || document.visibilityState !== "visible"
+        || !navigator.onLine
+      ) return;
+      requestRunning.current = true;
+      setRevalidationState("CHECKING");
+      const controller = new AbortController();
+      controllers.add(controller);
+      try {
+        const response = await fetch("/api/access-context", {
+          cache: "no-store",
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (disposed) return;
+        if (response.status === 401) {
+          router.replace("/login");
+          return;
+        }
+        if (response.status === 403) {
+          setAccessRevoked(true);
+          router.replace("/access-denied?reason=identity-revoked");
+          return;
+        }
+        if (!response.ok) throw new Error(`Access context ${response.status}`);
+        const nextContext = normalizeAccessContext(await response.json());
+        if (!canAccessPath(nextContext, pathname)) {
+          setAccessRevoked(true);
+          contextRef.current = nextContext;
+          setLiveContext(nextContext);
+          router.replace("/access-denied?reason=permission-revoked");
+          return;
+        }
+        const changed = accessFingerprint(nextContext) !== accessFingerprint(contextRef.current);
+        contextRef.current = nextContext;
+        setLiveContext(nextContext);
+        setRevalidationState("CURRENT");
+        if (changed) router.refresh();
+      } catch (error) {
+        if (!disposed && !(error instanceof DOMException && error.name === "AbortError")) {
+          setRevalidationState("DEGRADED");
+        }
+      } finally {
+        controllers.delete(controller);
+        requestRunning.current = false;
+      }
     };
-    const interval = window.setInterval(refresh, 30_000);
-    window.addEventListener("online", refresh);
-    document.addEventListener("visibilitychange", refresh);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void refreshAccess();
+    };
+    const interval = window.setInterval(() => void refreshAccess(), 5_000);
+    window.addEventListener("online", refreshAccess);
+    window.addEventListener("focus", refreshAccess);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      disposed = true;
+      controllers.forEach((controller) => controller.abort());
       window.clearInterval(interval);
-      window.removeEventListener("online", refresh);
-      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("online", refreshAccess);
+      window.removeEventListener("focus", refreshAccess);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [router]);
+  }, [pathname, router]);
+
+  const identityLine = [
+    liveContext.member.rank_name ?? "Sem patente",
+    liveContext.member.primary_position?.name,
+  ].filter(Boolean).join(" · ");
+
   return (
     <div className="app-shell">
-      <aside className="sidebar"><Sidebar context={context} /></aside>
+      <aside className="sidebar"><Sidebar context={liveContext} /></aside>
       <div className={clsx("mobile-drawer", open && "open")} aria-hidden={!open}>
         <button className="drawer-close" onClick={() => setOpen(false)} aria-label="Fechar menu"><X /></button>
-        <Sidebar context={context} close={() => setOpen(false)} />
+        <Sidebar context={liveContext} close={() => setOpen(false)} />
       </div>
       {open && <button className="drawer-scrim" onClick={() => setOpen(false)} aria-label="Fechar menu" />}
       <div className="work-area">
@@ -163,17 +258,27 @@ export function AppShell({ context, children }: { context: AccessContext; childr
           <button className="menu-trigger" onClick={() => setOpen(true)} aria-label="Abrir menu"><Menu /></button>
           <div className="system-state">
             <span><i className="state-dot operational" /> SISTEMA OPERACIONAL</span>
-            <span><i className="state-dot operational" /> API CONECTADA</span>
+            <span>
+              <i className={clsx("state-dot", revalidationState === "CURRENT" ? "operational" : revalidationState === "CHECKING" ? "checking" : "degraded")} />
+              {revalidationState === "CURRENT" ? "IDENTIDADE SINCRONIZADA" : revalidationState === "CHECKING" ? "REVALIDANDO ACESSO" : "REVALIDAÇÃO PENDENTE"}
+            </span>
           </div>
           <div className="member-control">
-            <div><strong>{context.member.mta_nick}</strong><span>{context.member.rank_name ?? "Sem patente"}</span></div>
+            <div><strong>{liveContext.member.mta_nick}</strong><span>{identityLine}</span></div>
             <ChevronDown className="member-chevron" size={15} aria-hidden="true" />
             <form action={logout}>
               <button className="account-exit" type="submit" aria-label="Sair do Centro de Comando"><LogOut size={15} aria-hidden="true" /></button>
             </form>
           </div>
         </header>
-        <main className="command-content">{children}</main>
+        <main className="command-content">
+          {accessRevoked ? (
+            <section className="access-revoked" role="alert">
+              <ShieldAlert size={28} aria-hidden="true" />
+              <div><strong>Acesso revogado</strong><p>Seu perfil Discord mudou e esta área deixou de estar disponível.</p></div>
+            </section>
+          ) : children}
+        </main>
       </div>
     </div>
   );

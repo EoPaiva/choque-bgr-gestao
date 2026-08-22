@@ -282,6 +282,128 @@ async def test_rank_reconciliation_rebuilds_real_order_and_preserves_ignored_row
     payload = json.loads(audit["after_json"])
     assert payload["ignored_role_ids"] == [19, 20]
     assert payload["deactivated"] == 1
+    reconciliation = await database.fetchone(
+        """
+        SELECT j.id, j.mode, j.status, o.action_type, o.payload_json
+        FROM identity_reconciliation_jobs j
+        JOIN web_action_outbox o ON o.correlation_id=j.correlation_id
+        WHERE j.guild_id=123
+        """
+    )
+    assert reconciliation is not None
+    assert (reconciliation["mode"], reconciliation["status"]) == ("APPLY", "PENDING")
+    assert reconciliation["action_type"] == "IDENTITY_RECONCILE_BULK"
+    assert json.loads(reconciliation["payload_json"])["source"] == "RANK_CATALOG_IMPORTED"
+    assert payload["reconciliation_job_id"] == reconciliation["id"]
+
+    mappings = await database.fetchall(
+        """
+        SELECT discord_role_id, enabled
+        FROM discord_role_mappings
+        WHERE guild_id=123 AND mapping_type='RANK'
+        ORDER BY priority
+        """
+    )
+    assert [row["discord_role_id"] for row in mappings if row["enabled"]] == [
+        choice.role_id
+        for choice in choices
+        if choice.name not in {"Xenon", "ALTO COMANDO★"}
+    ]
+    ignored_mapping = await database.fetchone(
+        """
+        SELECT enabled
+        FROM discord_role_mappings
+        WHERE guild_id=123 AND discord_role_id=20 AND mapping_type='RANK'
+        """
+    )
+    assert ignored_mapping["enabled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_rank_role_adapter_moves_conflict_and_disables_removed_mapping(service_bundle):
+    database = service_bundle["database"]
+    settings = service_bundle["settings"]
+    first_rank_id = await database.execute(
+        """
+        INSERT INTO ranks(guild_id, name, prefix, level, rbac_profile, created_at)
+        VALUES (123, 'Soldado', '[SD]', 1, 'MEMBRO', 1)
+        """
+    )
+    second_rank_id = await database.execute(
+        """
+        INSERT INTO ranks(guild_id, name, prefix, level, rbac_profile, created_at)
+        VALUES (123, 'Cabo', '[CB]', 2, 'GRADUADO', 1)
+        """
+    )
+
+    await settings.set_rank_role_mapping(123, first_rank_id, 9_001, 456)
+    await settings.set_rank_role_mapping(123, second_rank_id, 9_001, 456)
+
+    ranks = await database.fetchall(
+        "SELECT id, discord_role_id FROM ranks WHERE id IN (?, ?) ORDER BY id",
+        (first_rank_id, second_rank_id),
+    )
+    assert [row["discord_role_id"] for row in ranks] == [None, 9_001]
+    canonical = await database.fetchone(
+        """
+        SELECT rank_id, enabled, internal_code
+        FROM discord_role_mappings
+        WHERE guild_id=123 AND discord_role_id=9001 AND mapping_type='RANK'
+        """
+    )
+    assert dict(canonical) == {
+        "rank_id": second_rank_id,
+        "enabled": 1,
+        "internal_code": f"RANK_{second_rank_id}",
+    }
+
+    await settings.set_rank_role_mapping(123, second_rank_id, None, 456)
+
+    removed_rank = await database.fetchone(
+        "SELECT discord_role_id FROM ranks WHERE id=?",
+        (second_rank_id,),
+    )
+    removed_mapping = await database.fetchone(
+        """
+        SELECT enabled
+        FROM discord_role_mappings
+        WHERE guild_id=123 AND discord_role_id=9001 AND mapping_type='RANK'
+        """
+    )
+    assert removed_rank["discord_role_id"] is None
+    assert removed_mapping["enabled"] == 0
+
+
+@pytest.mark.asyncio
+async def test_legacy_rank_import_populates_canonical_mapping(service_bundle, tmp_path):
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "GUILD_ID": "987",
+                "HIERARQUIA": [
+                    {"display_name": "Soldado:", "prefix": "[SD]", "role_id": "7654"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    imported_guild_id = await service_bundle["settings"].import_legacy(config_path)
+
+    assert imported_guild_id == 987
+    rank = await service_bundle["database"].fetchone(
+        "SELECT id, discord_role_id FROM ranks WHERE guild_id=987 AND level=1"
+    )
+    mapping = await service_bundle["database"].fetchone(
+        """
+        SELECT rank_id, enabled
+        FROM discord_role_mappings
+        WHERE guild_id=987 AND discord_role_id=7654 AND mapping_type='RANK'
+        """
+    )
+    assert rank["discord_role_id"] == 7654
+    assert dict(mapping) == {"rank_id": rank["id"], "enabled": 1}
 
 
 @pytest.mark.asyncio

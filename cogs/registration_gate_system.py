@@ -7,9 +7,91 @@ from typing import TYPE_CHECKING, cast
 import discord
 from discord.ext import commands, tasks
 
+from choque.embeds import branded_embed
+from choque.errors import PermissionDenied, ValidationError
 from choque.registration_gate import ACCESS_CLASSES
+from choque.time_utils import discord_timestamp
 
 LOGGER = logging.getLogger(__name__)
+
+
+def registration_review_embed(bot: ChoqueBot, record) -> discord.Embed:
+    return branded_embed(
+        bot.config.branding,
+        title=f"🪪 Nova identificação • CAD-{int(record['id']):04d}",
+        description=(
+            f"**Solicitante:** <@{record['discord_id']}>\n"
+            f"**Nick BGR:** {record['mta_nick'] or '—'}\n"
+            f"**ID BGR:** {record['bgr_id'] or '—'}\n"
+            f"**Situação:** `{record['status']}`\n"
+            f"**Conflito:** `{record['conflict_code'] or 'NENHUM'}`\n\n"
+            "Use **Abrir fila de cadastros** para analisar pela Central Administrativa."
+        ),
+    )
+
+
+def registration_result_embed(bot: ChoqueBot, record) -> discord.Embed:
+    approved = str(record["status"]) == "REGISTERED"
+    reviewed_at = int(record["reviewed_at"] or record["updated_at"])
+    return branded_embed(
+        bot.config.branding,
+        title=(
+            f"{'✅' if approved else '⛔'} CAD-{int(record['id']):04d} • "
+            f"{'Aprovado' if approved else 'Negado'}"
+        ),
+        description=(
+            f"**Solicitante:** <@{record['discord_id']}>\n"
+            f"**Nick BGR:** {record['mta_nick'] or '—'}\n"
+            f"**ID BGR:** {record['bgr_id'] or '—'}\n"
+            f"**Responsável:** <@{record['reviewed_by']}>\n"
+            f"**Motivo:** {record['review_reason'] or 'Não informado'}\n"
+            f"**Decisão:** {discord_timestamp(reviewed_at, 'F')}"
+        ),
+    )
+
+
+class RegistrationReviewQueueView(discord.ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Abrir fila de cadastros",
+        emoji="📥",
+        style=discord.ButtonStyle.danger,
+        custom_id="choque:registration:open-review-queue:v1",
+    )
+    async def open_queue(
+        self, interaction: discord.Interaction, _: discord.ui.Button
+    ) -> None:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            raise ValidationError("Use este painel dentro do servidor.")
+        bot = cast("ChoqueBot", interaction.client)
+        if not await bot.services.permissions.has(interaction.user, "registration.view"):
+            raise PermissionDenied("Você não possui permissão para consultar cadastros.")
+        rows = await bot.services.registration_gate.queue(interaction.guild.id)
+        if not rows:
+            await interaction.response.send_message(
+                "✅ Nenhum cadastro aguardando revisão.", ephemeral=True
+            )
+            return
+        from cogs.personnel_commands import GateRegistrationListView
+
+        await interaction.response.send_message(
+            "Selecione o cadastro que deseja analisar:",
+            view=GateRegistrationListView(rows),
+            ephemeral=True,
+        )
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item[discord.ui.View],
+    ) -> None:
+        del item
+        from cogs.config_ui import respond_error
+
+        await respond_error(interaction, error)
 
 
 class RegistrationGateSystem(commands.Cog):
@@ -23,7 +105,9 @@ class RegistrationGateSystem(commands.Cog):
         self.bot = cast("ChoqueBot", bot)
         self.services = self.bot.services
         self._locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._review_locks: dict[int, asyncio.Lock] = {}
         self._startup_done: set[int] = set()
+        self.bot.add_view(RegistrationReviewQueueView())
         if not self.bot.check_mode:
             self.retry_pending_sync.start()
 
@@ -53,6 +137,132 @@ class RegistrationGateSystem(commands.Cog):
     async def _role(self, guild: discord.Guild, setting_key: str) -> discord.Role | None:
         role_id = await self.services.settings.get(guild.id, setting_key)
         return guild.get_role(int(role_id)) if role_id else None
+
+    async def _review_channel(self, guild: discord.Guild) -> discord.TextChannel:
+        channel_id = await self.services.settings.get(
+            guild.id, "registration_approval_channel_id"
+        )
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        if not isinstance(channel, discord.TextChannel):
+            raise ValidationError("Canal de aprovação de cadastros não foi configurado.")
+        return channel
+
+    async def _history_channel(self, guild: discord.Guild) -> discord.TextChannel:
+        channel_id = await self.services.settings.get(
+            guild.id, "registration_history_channel_id"
+        )
+        channel = guild.get_channel(int(channel_id)) if channel_id else None
+        if isinstance(channel, discord.TextChannel):
+            return channel
+        registry = await self.services.settings.get(guild.id, "discord_layout_registry_v2", {})
+        registry_id = (
+            registry.get("channels", {}).get("archive.members")
+            if isinstance(registry, dict)
+            else None
+        )
+        channel = guild.get_channel(int(registry_id)) if registry_id else None
+        if not isinstance(channel, discord.TextChannel):
+            audit_id = await self.services.settings.get(guild.id, "audit_channel_id")
+            channel = guild.get_channel(int(audit_id)) if audit_id else None
+        if not isinstance(channel, discord.TextChannel):
+            raise ValidationError("Canal de histórico de cadastros não foi configurado.")
+        return channel
+
+    async def publish_registration_for_review(self, guild: discord.Guild, record) -> discord.Message:
+        channel = await self._review_channel(guild)
+        lock = self._review_locks.setdefault(guild.id, asyncio.Lock())
+        async with lock:
+            message = None
+            if record["review_channel_id"] and record["review_message_id"]:
+                existing_channel = guild.get_channel(int(record["review_channel_id"]))
+                if isinstance(existing_channel, discord.TextChannel):
+                    try:
+                        message = await existing_channel.fetch_message(
+                            int(record["review_message_id"])
+                        )
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        message = None
+            if message is None:
+                message = await channel.send(
+                    embed=registration_review_embed(self.bot, record),
+                    view=RegistrationReviewQueueView(),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await message.edit(
+                    embed=registration_review_embed(self.bot, record),
+                    view=RegistrationReviewQueueView(),
+                )
+            await self.services.registration_gate.record_review_notification(
+                int(record["id"]), message.channel.id, message.id
+            )
+            return message
+
+    async def finalize_registration_review(
+        self,
+        guild: discord.Guild,
+        record,
+        *,
+        actor_id: int | None,
+    ) -> discord.Message:
+        destination = await self._history_channel(guild)
+        lock = self._review_locks.setdefault(guild.id, asyncio.Lock())
+        async with lock:
+            result_message = None
+            if record["result_channel_id"] and record["result_message_id"]:
+                existing_channel = guild.get_channel(int(record["result_channel_id"]))
+                if isinstance(existing_channel, discord.TextChannel):
+                    try:
+                        result_message = await existing_channel.fetch_message(
+                            int(record["result_message_id"])
+                        )
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        result_message = None
+            if result_message is None:
+                result_message = await destination.send(
+                    embed=registration_result_embed(self.bot, record),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            else:
+                await result_message.edit(embed=registration_result_embed(self.bot, record))
+            await self.services.registration_gate.mark_review_result_delivered(
+                int(record["id"]),
+                actor_id=actor_id,
+                channel_id=result_message.channel.id,
+                message_id=result_message.id,
+            )
+            if record["review_channel_id"] and record["review_message_id"]:
+                source_channel = guild.get_channel(int(record["review_channel_id"]))
+                if isinstance(source_channel, discord.TextChannel):
+                    try:
+                        source = await source_channel.fetch_message(int(record["review_message_id"]))
+                        if source.id != result_message.id:
+                            await source.delete()
+                    except discord.NotFound:
+                        pass
+                    except (discord.Forbidden, discord.HTTPException):
+                        LOGGER.exception(
+                            "Falha ao retirar cadastro da Portaria %s da fila", record["id"]
+                        )
+            return result_message
+
+    async def reconcile_review_notifications(self, guild: discord.Guild) -> None:
+        for record in await self.services.registration_gate.pending_review_notifications(
+            guild.id, limit=100
+        ):
+            try:
+                await self.publish_registration_for_review(guild, record)
+            except Exception:
+                LOGGER.exception("Falha ao publicar cadastro da Portaria %s", record["id"])
+        for record in await self.services.registration_gate.undelivered_review_results(
+            guild.id, limit=100
+        ):
+            try:
+                await self.finalize_registration_review(
+                    guild, record, actor_id=int(record["reviewed_by"] or 0) or None
+                )
+            except Exception:
+                LOGGER.exception("Falha ao arquivar cadastro da Portaria %s", record["id"])
 
     async def _expected_role_state(
         self, member: discord.Member, record
@@ -310,6 +520,7 @@ class RegistrationGateSystem(commands.Cog):
                 elif record["sync_status"] in {"PENDING", "FAILED"}:
                     await self.sync_member_access(member, record)
             await self.validate_access(guild)
+            await self.reconcile_review_notifications(guild)
 
     @tasks.loop(minutes=2)
     async def retry_pending_sync(self) -> None:
@@ -322,6 +533,7 @@ class RegistrationGateSystem(commands.Cog):
                 member = guild.get_member(int(record["discord_id"]))
                 if member:
                     await self.sync_member_access(member, record)
+            await self.reconcile_review_notifications(guild)
 
     @retry_pending_sync.before_loop
     async def before_retry_pending_sync(self) -> None:

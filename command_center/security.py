@@ -13,8 +13,6 @@ from urllib.parse import unquote
 
 from fastapi import Header, HTTPException, Request, status
 
-from choque.rbac import PROFILE_PERMISSIONS
-
 LOGGER = logging.getLogger(__name__)
 SIGNATURE_VERSION = "choque-v1"
 NONCE_PATTERN = re.compile(r"^[A-Za-z0-9._:-]{16,128}$")
@@ -26,7 +24,18 @@ class WebActor:
     discord_id: int
     member_id: int
     profile: str
+    profile_name: str
     permissions: frozenset[str]
+    authorization_version: int
+    rank_id: int | None
+    primary_position_id: int | None
+    primary_position_code: str | None
+    primary_position_name: str | None
+    functions: tuple[dict[str, object], ...]
+    discord_roles_synced_at: int | None
+    identity_sync_status: str
+    discord_present: bool
+    technical_bootstrap: bool
     correlation_id: str
     session_issued_at: int
 
@@ -112,36 +121,37 @@ async def authenticate_request(
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Acesso restrito ao servidor oficial.")
     discord_id, guild_id = int(x_actor_discord_id), int(x_guild_id)
     services = request.app.state.services
-    member = await services.database.fetchone(
-        """
-        SELECT m.id, m.status, m.rank_sync_status, r.rbac_profile
-        FROM members m LEFT JOIN ranks r ON r.id=m.rank_id
-        WHERE m.guild_id=? AND m.discord_id=?
-        """,
-        (guild_id, discord_id),
-    )
-    if not member or str(member["status"]) in {"DISMISSED", "SUSPENDED"}:
+    access = await services.permissions.resolve_member_access(guild_id, discord_id)
+    technical_bootstrap = discord_id in _admin_ids()
+    if not access or access.member_status in {"DISMISSED", "SUSPENDED"}:
         await _record_access(request, guild_id, discord_id, "AUTH", "DENIED")
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Acesso restrito ao efetivo cadastrado.")
-    profile = "ADMINISTRADOR" if discord_id in _admin_ids() else str(
-        member["rbac_profile"] or "MEMBRO"
-    )
-    if profile != "MEMBRO" and str(member["rank_sync_status"] or "") in {
-        "MISSING_ROLE",
-        "MULTIPLE_RANKS",
-    }:
+    if not access.discord_present and not technical_bootstrap:
         await _record_access(request, guild_id, discord_id, "AUTH", "DENIED")
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Acesso administrativo indisponível.")
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Vínculo atual com o Discord não confirmado.")
     if not await services.security.session_allowed(guild_id, discord_id, issued_at):
         await _record_access(request, guild_id, discord_id, "AUTH", "DENIED")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Sessão revogada. Entre novamente.")
-    permissions = PROFILE_PERMISSIONS.get(profile, frozenset())
+    permissions = frozenset({"*"}) if technical_bootstrap else access.permissions
+    profile = "ADMINISTRADOR" if technical_bootstrap else access.profile
+    profile_name = "Administrador técnico" if technical_bootstrap else access.profile_name
     actor = WebActor(
         guild_id=guild_id,
         discord_id=discord_id,
-        member_id=int(member["id"]),
+        member_id=access.member_id,
         profile=profile,
+        profile_name=profile_name,
         permissions=permissions,
+        authorization_version=access.authorization_version,
+        rank_id=access.rank_id,
+        primary_position_id=access.primary_position_id,
+        primary_position_code=access.primary_position_code,
+        primary_position_name=access.primary_position_name,
+        functions=access.functions,
+        discord_roles_synced_at=access.discord_roles_synced_at,
+        identity_sync_status=access.identity_sync_status,
+        discord_present=access.discord_present,
+        technical_bootstrap=technical_bootstrap,
         correlation_id=correlation_id,
         session_issued_at=issued_at,
     )
@@ -207,6 +217,7 @@ def _is_sensitive_mutation(request: Request) -> bool:
             "/v1/admin/",
             "/v1/settings",
             "/v1/members/",
+            "/v1/discord/",
             "/v1/inbox/",
             "/v1/requests/",
             "/v1/maintenance/",

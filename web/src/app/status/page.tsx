@@ -14,7 +14,8 @@ const publicationChecks = [
   { label: "Código privado publicado sem histórico legado", state: "done" },
   { label: "Scanner de segredos e dependências", state: "done" },
   { label: "Runtime Railway unificado para SQLite", state: "done" },
-  { label: "API e worker Railway em produção", state: "done" },
+  { label: "Publicação da migration V23 na Railway", state: "blocked" },
+  { label: "Reconciliação Discord, identidade e RBAC", state: "pending" },
   { label: "Rotação de credenciais e permissões mínimas", state: "blocked" },
   { label: "Login Discord em validação final", state: "pending" },
 ];
@@ -29,14 +30,14 @@ export default function ProjectStatusPage() {
           <h1>CHOQUE <strong>— BGR</strong></h1>
           <p>Implantação do Sistema Integrado de Gestão</p>
         </div>
-        <div className="status-live-badge"><Radio size={14} /> PRODUÇÃO ONLINE</div>
+        <div className="status-live-badge"><Radio size={14} /> MANUTENÇÃO DE DEPLOY</div>
       </section>
 
       <section className="status-metrics" aria-label="Resumo da implantação">
-        <article><span>FASES CONCLUÍDAS</span><strong>20 / 22</strong><small>Núcleo funcional validado</small></article>
-        <article><span>TESTES AUTOMATIZADOS</span><strong>235+</strong><small>Python, UI e E2E</small></article>
-        <article><span>MIGRATION ATUAL</span><strong>V22</strong><small>SQLite íntegro e restaurável</small></article>
-        <article className="warning"><span>GATE PÚBLICO</span><strong>EXCEÇÃO</strong><small>Produção liberada com risco aceito</small></article>
+        <article><span>FASES CONCLUÍDAS</span><strong>21 / 24</strong><small>Fase 19 em validação final</small></article>
+        <article><span>TESTES AUTOMATIZADOS</span><strong>300+</strong><small>Python, UI e integração</small></article>
+        <article><span>MIGRATION PREPARADA</span><strong>V23</strong><small>Produção preservada em V22</small></article>
+        <article className="warning"><span>RUNTIME</span><strong>PAUSADO</strong><small>Railway bloqueou deploy no horário de pico</small></article>
       </section>
 
       <div className="status-grid">
@@ -62,7 +63,7 @@ export default function ProjectStatusPage() {
           </div>
           <aside className="status-security-note">
             <ShieldAlert size={22} />
-            <div><strong>Exceção operacional ativa</strong><p>O runtime foi liberado por autorização expressa. A rotação das credenciais expostas e a comprovação das permissões mínimas do bot continuam pendências obrigatórias.</p></div>
+            <div><strong>Publicação temporariamente retida</strong><p>O código e a migration V23 passaram nos testes, mas o plano Railway recusou novos deployments durante a janela de pico. Serviço, volume e backup permanecem preservados; o bot está offline até a retomada segura.</p></div>
           </aside>
         </section>
       </div>

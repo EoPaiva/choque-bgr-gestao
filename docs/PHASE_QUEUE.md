@@ -211,9 +211,46 @@ usuário autorizar um separador visual diferente. No **item 22**, GitHub, Vercel
 operacionais por exceção expressa, sem que o veredito `FAIL` tenha sido alterado. Rotação de
 credenciais, menor privilégio e validações humanas continuam dívida obrigatória.
 
+## Sincronização Discord, identidade funcional e RBAC
+
+23. 🔄 **Fase 19 — Sincronização Discord, identidade funcional e RBAC — EM EXECUÇÃO.** Executar a
+    partir de `docs/DISCORD_IDENTITY_RBAC_SYNC_SPEC.md` e da fonte integral
+    `docs/source-prompts/15-discord-role-access-sync-original.md`. Evoluir a reconciliação existente
+    para a pipeline única `DISCORD -> IDENTIDADE -> RBAC -> BOT + SITE`, separando patente, cargo
+    principal e funções secundárias, com mapping por role ID, versão de autorização, downgrade
+    imediato, startup/periódico/sob demanda, histórico, observabilidade e superfícies web.
+
+    Estado local em 2026-08-22: migration v23, pipeline, correlação, observabilidade, Portaria e
+    restauração do apelido anterior ao cadastro estão implementados; **272 testes Python**, Ruff,
+    compileall, secret scan, **29 Vitest**, ESLint, typecheck, build e migração sobre cópia v22
+    passaram. A Portaria publica pedidos no canal administrativo, oferece botão persistente para a
+    fila e arquiva a mensagem após decisão. Desligamentos capturam/restauram o apelido original.
+    A fase ainda não está concluída porque o rollout real foi bloqueado pela janela de capacidade do
+    plano gratuito da Railway. O deployment anterior foi removido após backup íntegro; serviço,
+    volume, variáveis e domínio permanecem preservados, mas o bot remoto está offline até a
+    plataforma aceitar novo deployment. Não iniciar instância com banco desatualizado.
+
+Regras obrigatórias:
+
+- reutilizar `RankSyncService`, `format_member_nickname()` e `PermissionService`; não criar fluxo
+  paralelo de patente ou autorização;
+- Discord é a fonte operacional de verdade para roles funcionais, mas cargos cosméticos e nomes
+  visuais não participam da autorização sem mapping explícito por ID;
+- preservar todas as funções secundárias e resolver a principal por prioridade configurada;
+- calcular permissões efetivas por perfil, patente, funções, grants e denies, com deny by default e
+  validação final sempre no backend;
+- concessão e remoção manual de role devem atualizar banco, bot e site; downgrade invalida sessão e
+  faz endpoint antigo responder `403` sem aguardar novo login;
+- integrar Portaria Digital e recrutamento, sem liberar identidade não aprovada nem alterar horas,
+  disciplina, candidaturas, avaliações ou cursos;
+- entregar mapping/sincronização no Centro de Comando, preview e reparo por painéis, sem depender de
+  comandos Discord;
+- executar os nove testes obrigatórios, cobertura adicional, QA completo e validação real
+  proporcional ao risco antes de marcar a fase como concluída.
+
 ## Empacotamento e publicação na Discloud
 
-23. ⏳ **Preparar o pacote final para Discloud Platinum — pendente e obrigatoriamente último.**
+24. ⏳ **Preparar o pacote final para Discloud Platinum — pendente e obrigatoriamente último.**
     Depois que todos os itens funcionais, correções de produção e gates anteriores estiverem
     concluídos, gerar o ZIP final exatamente no formato aceito pela Discloud e validar o pacote
     antes do upload. Esta etapa não pode ser antecipada enquanto o conteúdo do deploy ainda estiver
@@ -245,5 +282,5 @@ Regras obrigatórias para o pacote Discloud:
   `PROJECT_HANDOFF.md`, `docs/PHASE_QUEUE.md`, `docs/REQUEST_LEDGER.md` e
   `docs/IMPLEMENTATION_REPORT.md` com evidências reais.
 
-O item 23 será considerado concluído somente quando o ZIP passar por todas as validações, a
+O item 24 será considerado concluído somente quando o ZIP passar por todas as validações, a
 restauração segura do banco for comprovada e a aplicação estiver operacional na Discloud Platinum.

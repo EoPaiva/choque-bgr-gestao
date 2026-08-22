@@ -686,3 +686,23 @@ Fora do escopo atual: eventos, API e integração MTA.
   o CodeQL `32587617965` passou e preservou SARIF, embora o plano privado não habilite a interface de
   Code Scanning. A observação final confirmou uma instância Railway `RUNNING`, volume `READY`, health
   ok, um único marcador de conexão Discord, zero marcadores fatais, bot local offline e Vercel 200.
+
+## Fase 19 — identidade/RBAC e correções da Portaria (em execução, 2026-08-22)
+
+- A migration v23 consolida perfis de acesso, funções, mappings por role ID, projeções de identidade,
+  versão de autorização, jobs de reconciliação, eventos correlacionados e observabilidade compartilhada
+  por bot/API/site. A migração v22→v23 foi repetida sobre cópia do banco Railway com integrity ok e
+  zero violações de foreign key.
+- A Portaria Digital deixou de manter pedidos apenas na fila interna: a submissão publica ou restaura
+  uma mensagem no canal de aprovação, com botão persistente para a fila administrativa. Decisões
+  publicam resultado idempotente no histórico e retiram a mensagem pendente; startup e retry reparam
+  entregas ausentes sem desfazer decisões já persistidas.
+- O primeiro nickname oficial agora captura uma única vez o apelido anterior ao cadastro, inclusive o
+  estado sem nickname. Desligamento administrativo ou voluntário passa pelo sincronizador central,
+  remove cargos gerenciados e restaura o valor original, com auditoria de sucesso/falha.
+- QA local final deste corte: **272 pytest**, Ruff, compileall, `main.py --check` com migration 23,
+  scanner de segredos, **29 Vitest**, ESLint, TypeScript e build Next.js.
+- Antes do rollout foi criado novo backup remoto íntegro. O deployment Railway anterior foi removido
+  para garantir instância única, porém a plataforma bloqueou upload e redeploy durante a janela de pico
+  do plano gratuito. Serviço, volume, variáveis e domínio permanecem preservados; o bot remoto está
+  offline e a fase continua aberta até publicação, reconciliação e validação Discord reais.

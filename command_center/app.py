@@ -5,6 +5,8 @@ import hmac
 import json
 import logging
 import os
+import re
+import sqlite3
 import time
 import uuid
 from collections.abc import Mapping
@@ -25,7 +27,11 @@ from choque.errors import (
     PermissionDenied,
     ValidationError,
 )
+from choque.identity_queue import (
+    enqueue_identity_reconciliation as _enqueue_identity_reconciliation,
+)
 from choque.models import PersonnelActionType, RbacProfile
+from choque.rbac import ALL_KNOWN_PERMISSIONS
 from choque.time_utils import utc_now_ms
 
 from .rate_limit import SlidingWindowRateLimiter
@@ -53,6 +59,41 @@ def plain(value: Any) -> Any:
     if isinstance(value, list | tuple):
         return [plain(item) for item in value]
     return value
+
+
+def _job_with_observability(value: Any, *, observed_at: int) -> dict[str, object]:
+    payload = plain(value) if value is not None else {}
+    if not isinstance(payload, dict):
+        payload = {}
+    started_at = int(payload.get("started_at") or 0)
+    completed_at = int(payload.get("completed_at") or 0)
+    duration_ms: int | None = None
+    if started_at > 0:
+        finished_at = completed_at if completed_at >= started_at else observed_at
+        duration_ms = max(0, finished_at - started_at)
+    payload["duration_ms"] = duration_ms
+    return payload
+
+
+def _identity_event_payload(value: Any) -> dict[str, object]:
+    row = plain(value) if value is not None else {}
+    if not isinstance(row, dict):
+        row = {}
+    raw_actor_id = row.get("actor_id")
+    actor_id = int(raw_actor_id) if raw_actor_id not in (None, 0, "0", "") else None
+    correlation_id = str(row.get("correlation_id") or "").strip() or None
+    return {
+        "id": int(row.get("id") or 0),
+        "event_type": str(row.get("event_type") or "IDENTITY_EVENT"),
+        "source": str(row.get("source") or "UNKNOWN_SOURCE"),
+        "actor": {
+            "kind": "DISCORD_ACTOR" if actor_id is not None else "UNKNOWN_DISCORD_ACTOR",
+            "discord_id": actor_id,
+        },
+        "correlation_id": correlation_id,
+        "authorization_version": int(row.get("authorization_version") or 1),
+        "created_at": int(row.get("created_at") or 0),
+    }
 
 
 def validate_security_configuration() -> None:
@@ -331,6 +372,31 @@ class RbacBindingBody(StrictBody):
     profile: str
 
 
+class DiscordRoleMappingBody(StrictBody):
+    discord_role_id: int = Field(gt=0)
+    mapping_type: str = Field(min_length=4, max_length=30)
+    internal_code: str = Field(min_length=2, max_length=80)
+    display_name: str = Field(min_length=2, max_length=100)
+    priority: int = Field(default=0, ge=-10_000, le=10_000)
+    rank_id: int | None = Field(default=None, gt=0)
+    position_id: int | None = Field(default=None, gt=0)
+    access_profile_id: int | None = Field(default=None, gt=0)
+    is_primary_position_candidate: bool = False
+    enabled: bool = True
+
+
+class DiscordPermissionRuleBody(StrictBody):
+    subject_type: str = Field(min_length=4, max_length=20)
+    subject_id: int = Field(gt=0)
+    permission: str = Field(min_length=1, max_length=100)
+    effect: str = Field(min_length=4, max_length=5)
+    reason: str | None = Field(default=None, max_length=500)
+
+
+class IdentityReconciliationApplyBody(StrictBody):
+    preview_job_id: int = Field(gt=0)
+
+
 class RecruitmentStartBody(StrictBody):
     candidate_nick: str = Field(min_length=2, max_length=80)
     bgr_id: str = Field(min_length=1, max_length=40)
@@ -526,6 +592,108 @@ async def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+def _public_function(value: Mapping[str, object]) -> dict[str, object]:
+    return {
+        "id": value.get("id"),
+        "code": value.get("code"),
+        "name": value.get("name"),
+        "priority": value.get("priority"),
+        "is_primary": bool(value.get("is_primary")),
+    }
+
+
+async def _member_identity_projection(
+    request: Request,
+    guild_id: int,
+    *,
+    member_id: int | None = None,
+    discord_id: int | None = None,
+) -> dict[str, object] | None:
+    if member_id is None and discord_id is None:
+        raise ValueError("member_id ou discord_id é obrigatório")
+    selector = "m.id=?" if member_id is not None else "m.discord_id=?"
+    selector_value = member_id if member_id is not None else discord_id
+    row = await request.app.state.services.database.fetchone(
+        f"""
+        SELECT m.id, m.discord_id, m.mta_nick, m.character_id, m.status,
+               m.rank_id, r.name AS rank_name, r.prefix AS rank_prefix,
+               m.primary_position_id, fp.code AS primary_position_code,
+               fp.name AS primary_position_name,
+               m.access_profile_id, ap.code AS access_profile_code,
+               ap.name AS access_profile_name,
+               m.discord_roles_synced_at, m.authorization_version,
+               m.identity_sync_status, m.discord_present
+        FROM members m
+        LEFT JOIN ranks r ON r.id=m.rank_id
+        LEFT JOIN functional_positions fp ON fp.id=m.primary_position_id
+        LEFT JOIN access_profiles ap ON ap.id=m.access_profile_id
+        WHERE m.guild_id=? AND {selector}
+        """,
+        (guild_id, selector_value),
+    )
+    if not row:
+        return None
+    functions = await request.app.state.services.database.fetchall(
+        """
+        SELECT fp.id, fp.code, fp.name, fp.priority, mp.is_primary
+        FROM member_positions mp
+        JOIN functional_positions fp ON fp.id=mp.position_id
+        WHERE mp.member_id=? AND fp.enabled=1
+        ORDER BY mp.is_primary DESC, fp.priority DESC, fp.id
+        """,
+        (row["id"],),
+    )
+    rank = (
+        {
+            "id": int(row["rank_id"]),
+            "name": row["rank_name"],
+            "prefix": row["rank_prefix"],
+        }
+        if row["rank_id"] is not None
+        else None
+    )
+    primary_position = (
+        {
+            "id": int(row["primary_position_id"]),
+            "code": row["primary_position_code"],
+            "name": row["primary_position_name"],
+        }
+        if row["primary_position_id"] is not None
+        else None
+    )
+    access_profile = (
+        {
+            "id": int(row["access_profile_id"]),
+            "code": row["access_profile_code"],
+            "name": row["access_profile_name"],
+        }
+        if row["access_profile_id"] is not None
+        else None
+    )
+    return {
+        "id": int(row["id"]),
+        "discord_id": int(row["discord_id"]),
+        "mta_nick": row["mta_nick"],
+        "character_id": row["character_id"],
+        "status": row["status"],
+        "rank": rank,
+        "rank_name": rank["name"] if rank else None,
+        "rank_prefix": rank["prefix"] if rank else None,
+        "primary_position": primary_position,
+        "primary_position_code": primary_position["code"] if primary_position else None,
+        "primary_position_name": primary_position["name"] if primary_position else None,
+        "functions": [_public_function(plain(item)) for item in functions],
+        "access_profile": access_profile,
+        "access_profile_code": access_profile["code"] if access_profile else None,
+        "access_profile_name": access_profile["name"] if access_profile else None,
+        "discord_synced_at": row["discord_roles_synced_at"],
+        "discord_roles_synced_at": row["discord_roles_synced_at"],
+        "authorization_version": int(row["authorization_version"] or 1),
+        "identity_sync_status": row["identity_sync_status"],
+        "discord_present": bool(row["discord_present"]),
+    }
+
+
 @app.get("/v1/security")
 async def security_dashboard(request: Request, actor: Actor) -> Any:
     require_permission(actor, "security.manage")
@@ -571,36 +739,53 @@ async def security_revoke_sessions(
     return {"status": "REVOKED"}
 
 
+@app.get("/v1/me")
 @app.get("/v1/context")
 async def context(request: Request, actor: Actor) -> dict[str, object]:
-    row = await request.app.state.services.database.fetchone(
-        """
-        SELECT m.discord_id, m.mta_nick, m.character_id, m.status,
-               r.name AS rank_name, r.prefix AS rank_prefix
-        FROM members m LEFT JOIN ranks r ON r.id=m.rank_id
-        WHERE m.guild_id=? AND m.id=?
-        """,
-        (actor.guild_id, actor.member_id),
+    member = await _member_identity_projection(
+        request, actor.guild_id, member_id=actor.member_id
     )
+    if member is None:
+        raise HTTPException(404, "Membro não encontrado.")
+    # Keep the original flat fields during the web client's transition to the
+    # structured identity contract. Authorization is always server-resolved.
+    legacy_member = {
+        "discord_id": member["discord_id"],
+        "mta_nick": member["mta_nick"],
+        "character_id": member["character_id"],
+        "status": member["status"],
+        "rank_name": (member["rank"] or {}).get("name"),
+        "rank_prefix": (member["rank"] or {}).get("prefix"),
+        **member,
+    }
     return {
-        "member": plain(row),
+        "member": legacy_member,
+        "access": {
+            "profile": actor.profile,
+            "profile_name": actor.profile_name,
+            "permissions": sorted(actor.permissions),
+            "authorization_version": actor.authorization_version,
+            "technical_bootstrap": actor.technical_bootstrap,
+        },
         "profile": actor.profile,
         "permissions": sorted(actor.permissions),
+        "authorization_version": actor.authorization_version,
         "guild_id": actor.guild_id,
     }
 
 
 @app.get("/v1/dashboard")
 async def dashboard(request: Request, actor: Actor) -> dict[str, object]:
-    permission = "operations.view" if actor.profile != "MEMBRO" else "patrol.view.self"
-    require_permission(actor, permission)
+    has_all_operations = actor.can("operations.view")
+    if not has_all_operations:
+        require_permission(actor, "patrol.view.self")
     services = request.app.state.services
     readiness, patrols, queue = await asyncio.gather(
         services.operations.readiness(actor.guild_id),
         services.operations.active_patrols(actor.guild_id),
         services.operations.queue(actor.guild_id),
     )
-    if actor.profile == "MEMBRO":
+    if not has_all_operations:
         member_token = str(actor.member_id)
         patrols = [
             patrol
@@ -696,31 +881,64 @@ async def members(
         f"""
         SELECT m.id, m.discord_id, m.mta_nick, m.character_id, m.status,
                m.joined_at, m.last_activity_at, m.rank_sync_status,
+               m.authorization_version, m.discord_roles_synced_at,
+               m.identity_sync_status, m.discord_present,
                r.name AS rank_name, r.prefix AS rank_prefix, r.level AS rank_level,
+               fp.code AS primary_position_code, fp.name AS primary_position_name,
+               ap.code AS access_profile, ap.name AS access_profile_name,
                COALESCE((SELECT COUNT(*) FROM patrol_members pm JOIN patrols p ON p.id=pm.patrol_id
                          WHERE pm.member_id=m.id AND p.status='CLOSED'), 0) AS patrols,
                COALESCE((SELECT SUM(s.patrol_duration_ms + COALESCE((SELECT SUM(sa.delta_ms)
                          FROM shift_adjustments sa WHERE sa.shift_id=s.id), 0))
                          FROM shifts s WHERE s.member_id=m.id AND s.validation_status='VALID'), 0)
                          AS valid_hours_ms
-        FROM members m LEFT JOIN ranks r ON r.id=m.rank_id
+        FROM members m
+        LEFT JOIN ranks r ON r.id=m.rank_id
+        LEFT JOIN functional_positions fp ON fp.id=m.primary_position_id
+        LEFT JOIN access_profiles ap ON ap.id=m.access_profile_id
         WHERE {" AND ".join(filters)}
         ORDER BY COALESCE(r.level, -1) DESC, m.mta_nick LIMIT ?
         """,
         tuple(params),
     )
-    return plain(rows)
+    result = [plain(row) for row in rows]
+    member_ids = [int(row["id"]) for row in result]
+    positions_by_member: dict[int, list[dict[str, object]]] = {
+        member_id: [] for member_id in member_ids
+    }
+    if member_ids:
+        position_rows = await request.app.state.services.database.fetchall(
+            f"""
+            SELECT mp.member_id, fp.id, fp.code, fp.name, fp.priority, mp.is_primary
+            FROM member_positions mp
+            JOIN functional_positions fp ON fp.id=mp.position_id
+            WHERE mp.member_id IN ({','.join('?' for _ in member_ids)}) AND fp.enabled=1
+            ORDER BY mp.member_id, mp.is_primary DESC, fp.priority DESC, fp.id
+            """,
+            tuple(member_ids),
+        )
+        for position in position_rows:
+            positions_by_member[int(position["member_id"])].append(
+                _public_function(plain(position))
+            )
+    for row in result:
+        row["functions"] = positions_by_member[int(row["id"])]
+        row["discord_present"] = bool(row["discord_present"])
+    return result
 
 
 @app.get("/v1/members/{discord_id}")
 async def member_detail(request: Request, discord_id: int, actor: Actor) -> Any:
     if discord_id != actor.discord_id:
         require_permission(actor, "dossier.view")
-    dossier, eligibility = await asyncio.gather(
+    dossier, eligibility, identity = await asyncio.gather(
         request.app.state.services.operations.dossier(actor.guild_id, discord_id),
         request.app.state.services.operations.promotion_eligibility(actor.guild_id, discord_id),
+        _member_identity_projection(request, actor.guild_id, discord_id=discord_id),
     )
-    return plain({"dossier": dossier, "eligibility": eligibility})
+    if identity is None:
+        raise HTTPException(404, "Membro não encontrado.")
+    return plain({"dossier": dossier, "eligibility": eligibility, "identity": identity})
 
 
 @app.post("/v1/members/{discord_id}/rank")
@@ -752,6 +970,963 @@ async def change_rank(
             "correlation_id": correlation_id,
         }
     )
+
+
+_PERMISSION_RULE_TABLES: dict[str, tuple[str, str]] = {
+    "PROFILE": ("access_profile_permissions", "access_profile_id"),
+    "RANK": ("rank_permissions", "rank_id"),
+    "POSITION": ("functional_position_permissions", "position_id"),
+}
+_PERMISSION_SUBJECT_TYPES = frozenset({*_PERMISSION_RULE_TABLES, "MEMBER"})
+_PERMISSION_NAME_PATTERN = re.compile(r"[a-z][a-z0-9]*(?:[._:-][a-z0-9]+)*")
+
+
+def _normalize_permission_subject_type(value: str) -> str:
+    subject_type = value.strip().upper()
+    if subject_type not in _PERMISSION_SUBJECT_TYPES:
+        raise HTTPException(422, "Tipo de sujeito da permissão inválido.")
+    return subject_type
+
+
+def _normalize_permission_name(value: str) -> str:
+    permission = value.strip().lower()
+    if permission != "*" and not _PERMISSION_NAME_PATTERN.fullmatch(permission):
+        raise HTTPException(422, "Nome de permissão inválido.")
+    return permission
+
+
+async def _permission_subject(
+    connection,
+    *,
+    guild_id: int,
+    subject_type: str,
+    subject_id: int,
+):
+    if subject_type == "PROFILE":
+        sql = "SELECT id, name FROM access_profiles WHERE guild_id=? AND id=?"
+    elif subject_type == "RANK":
+        sql = "SELECT id, name FROM ranks WHERE guild_id=? AND id=?"
+    elif subject_type == "POSITION":
+        sql = "SELECT id, name FROM functional_positions WHERE guild_id=? AND id=?"
+    else:
+        sql = """
+            SELECT id, COALESCE(NULLIF(mta_nick, ''), CAST(discord_id AS TEXT)) AS name
+            FROM members WHERE guild_id=? AND id=?
+        """
+    cursor = await connection.execute(sql, (guild_id, subject_id))
+    subject = await cursor.fetchone()
+    if subject is None:
+        raise HTTPException(422, "Sujeito da permissão não pertence a esta guild.")
+    return subject
+
+
+async def _bump_guild_authorization_versions(connection, guild_id: int) -> int:
+    cursor = await connection.execute(
+        """
+        UPDATE members
+        SET authorization_version=authorization_version+1
+        WHERE guild_id=?
+        """,
+        (guild_id,),
+    )
+    return max(0, int(cursor.rowcount))
+
+
+@app.get("/v1/discord/permissions")
+async def discord_permissions(request: Request, actor: Actor) -> Any:
+    require_permission(actor, "identity.configure")
+    services = request.app.state.services
+    await services.permissions.ensure_defaults(actor.guild_id)
+    profiles, ranks, positions, members, rules, configured_permissions = await asyncio.gather(
+        services.database.fetchall(
+            """
+            SELECT id, code, name, priority, enabled
+            FROM access_profiles
+            WHERE guild_id=?
+            ORDER BY priority DESC, name, id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT id, name, prefix, level, active
+            FROM ranks
+            WHERE guild_id=?
+            ORDER BY active DESC, level DESC, name, id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT id, code, name, priority, enabled
+            FROM functional_positions
+            WHERE guild_id=?
+            ORDER BY enabled DESC, priority DESC, name, id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT id, discord_id, mta_nick, status
+            FROM members
+            WHERE guild_id=?
+            ORDER BY mta_nick COLLATE NOCASE, id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT 'PROFILE' AS subject_type, ap.id AS subject_id,
+                   ap.name AS subject_name, rule.permission, rule.effect,
+                   NULL AS reason, rule.updated_at
+            FROM access_profile_permissions rule
+            JOIN access_profiles ap ON ap.id=rule.access_profile_id
+            WHERE ap.guild_id=?
+            UNION ALL
+            SELECT 'RANK', r.id, r.name, rule.permission, rule.effect,
+                   NULL, rule.updated_at
+            FROM rank_permissions rule
+            JOIN ranks r ON r.id=rule.rank_id
+            WHERE r.guild_id=?
+            UNION ALL
+            SELECT 'POSITION', fp.id, fp.name, rule.permission, rule.effect,
+                   NULL, rule.updated_at
+            FROM functional_position_permissions rule
+            JOIN functional_positions fp ON fp.id=rule.position_id
+            WHERE fp.guild_id=?
+            UNION ALL
+            SELECT 'MEMBER', m.id,
+                   COALESCE(NULLIF(m.mta_nick, ''), CAST(m.discord_id AS TEXT)),
+                   rule.permission, rule.effect, rule.reason, rule.updated_at
+            FROM member_permission_overrides rule
+            JOIN members m ON m.id=rule.member_id
+            WHERE m.guild_id=?
+            ORDER BY subject_type, subject_name, permission
+            """,
+            (actor.guild_id, actor.guild_id, actor.guild_id, actor.guild_id),
+        ),
+        services.database.fetchall(
+            """
+            SELECT rule.permission
+            FROM access_profile_permissions rule
+            JOIN access_profiles ap ON ap.id=rule.access_profile_id
+            WHERE ap.guild_id=?
+            UNION
+            SELECT rule.permission
+            FROM rank_permissions rule
+            JOIN ranks r ON r.id=rule.rank_id
+            WHERE r.guild_id=?
+            UNION
+            SELECT rule.permission
+            FROM functional_position_permissions rule
+            JOIN functional_positions fp ON fp.id=rule.position_id
+            WHERE fp.guild_id=?
+            UNION
+            SELECT rule.permission
+            FROM member_permission_overrides rule
+            JOIN members m ON m.id=rule.member_id
+            WHERE m.guild_id=?
+            """,
+            (actor.guild_id, actor.guild_id, actor.guild_id, actor.guild_id),
+        ),
+    )
+    normalized_rules = [plain(row) for row in rules]
+    catalog = sorted(
+        {
+            *ALL_KNOWN_PERMISSIONS,
+            *(str(row["permission"]) for row in configured_permissions),
+        }
+    )
+    return {
+        "catalog": catalog,
+        "profiles": [
+            {
+                "id": int(row["id"]),
+                "code": str(row["code"]),
+                "name": str(row["name"]),
+                "priority": int(row["priority"]),
+                "enabled": bool(row["enabled"]),
+            }
+            for row in profiles
+        ],
+        "ranks": [
+            {
+                "id": int(row["id"]),
+                "name": str(row["name"]),
+                "prefix": str(row["prefix"]),
+                "level": int(row["level"]),
+                "active": bool(row["active"]),
+            }
+            for row in ranks
+        ],
+        "positions": [
+            {
+                "id": int(row["id"]),
+                "code": str(row["code"]),
+                "name": str(row["name"]),
+                "priority": int(row["priority"]),
+                "enabled": bool(row["enabled"]),
+            }
+            for row in positions
+        ],
+        "members": [
+            {
+                "id": int(row["id"]),
+                "discord_id": int(row["discord_id"]),
+                "mta_nick": str(row["mta_nick"]),
+                "status": str(row["status"]),
+            }
+            for row in members
+        ],
+        "rules": normalized_rules,
+        "summary": {
+            "total": len(normalized_rules),
+            "grants": sum(row["effect"] == "GRANT" for row in normalized_rules),
+            "denies": sum(row["effect"] == "DENY" for row in normalized_rules),
+        },
+    }
+
+
+@app.put("/v1/discord/permissions")
+async def upsert_discord_permission_rule(
+    request: Request,
+    body: DiscordPermissionRuleBody,
+    actor: Actor,
+) -> Any:
+    require_permission(actor, "identity.configure")
+    services = request.app.state.services
+    subject_type = _normalize_permission_subject_type(body.subject_type)
+    permission = _normalize_permission_name(body.permission)
+    effect = body.effect.strip().upper()
+    if effect not in {"GRANT", "DENY"}:
+        raise HTTPException(422, "Efeito deve ser GRANT ou DENY.")
+    reason = body.reason.strip() if body.reason else None
+    if subject_type == "MEMBER" and (reason is None or len(reason) < 3):
+        raise HTTPException(422, "Regras individuais exigem uma razão com ao menos 3 caracteres.")
+
+    now = utc_now_ms()
+    async with services.database.transaction() as connection:
+        subject = await _permission_subject(
+            connection,
+            guild_id=actor.guild_id,
+            subject_type=subject_type,
+            subject_id=body.subject_id,
+        )
+        if subject_type == "MEMBER":
+            cursor = await connection.execute(
+                """
+                SELECT permission, effect, reason, created_by, created_at, updated_at
+                FROM member_permission_overrides
+                WHERE member_id=? AND permission=?
+                """,
+                (body.subject_id, permission),
+            )
+            before = await cursor.fetchone()
+            await connection.execute(
+                """
+                INSERT INTO member_permission_overrides(
+                    member_id, permission, effect, reason, created_by, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(member_id, permission) DO UPDATE SET
+                    effect=excluded.effect,
+                    reason=excluded.reason,
+                    created_by=excluded.created_by,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    body.subject_id,
+                    permission,
+                    effect,
+                    reason,
+                    actor.discord_id,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            table, foreign_key = _PERMISSION_RULE_TABLES[subject_type]
+            cursor = await connection.execute(
+                f"""
+                SELECT permission, effect, created_at, updated_at
+                FROM {table}
+                WHERE {foreign_key}=? AND permission=?
+                """,
+                (body.subject_id, permission),
+            )
+            before = await cursor.fetchone()
+            await connection.execute(
+                f"""
+                INSERT INTO {table}({foreign_key}, permission, effect, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT({foreign_key}, permission) DO UPDATE SET
+                    effect=excluded.effect,
+                    updated_at=excluded.updated_at
+                """,
+                (body.subject_id, permission, effect, now, now),
+            )
+
+        rule = {
+            "subject_type": subject_type,
+            "subject_id": body.subject_id,
+            "subject_name": str(subject["name"]),
+            "permission": permission,
+            "effect": effect,
+            "reason": reason if subject_type == "MEMBER" else None,
+            "updated_at": now,
+        }
+        bumped = await _bump_guild_authorization_versions(connection, actor.guild_id)
+        await services.audit.record(
+            actor.guild_id,
+            "DISCORD_PERMISSION_RULE_CONFIGURED",
+            actor_id=actor.discord_id,
+            target_id=body.subject_id,
+            before=plain(before),
+            after={
+                **rule,
+                "authorization_versions_bumped": bumped,
+                "request_id": actor.correlation_id,
+            },
+            connection=connection,
+        )
+    await services.permissions.invalidate(actor.guild_id)
+    return {"rule": rule, "authorization_versions_bumped": bumped}
+
+
+@app.delete("/v1/discord/permissions/{subject_type}/{subject_id}/{permission}")
+async def delete_discord_permission_rule(
+    request: Request,
+    subject_type: str,
+    subject_id: int,
+    permission: str,
+    actor: Actor,
+) -> Any:
+    require_permission(actor, "identity.configure")
+    services = request.app.state.services
+    normalized_subject_type = _normalize_permission_subject_type(subject_type)
+    normalized_permission = _normalize_permission_name(permission)
+    async with services.database.transaction() as connection:
+        subject = await _permission_subject(
+            connection,
+            guild_id=actor.guild_id,
+            subject_type=normalized_subject_type,
+            subject_id=subject_id,
+        )
+        if normalized_subject_type == "MEMBER":
+            table = "member_permission_overrides"
+            foreign_key = "member_id"
+            cursor = await connection.execute(
+                """
+                SELECT permission, effect, reason, created_by, created_at, updated_at
+                FROM member_permission_overrides
+                WHERE member_id=? AND permission=?
+                """,
+                (subject_id, normalized_permission),
+            )
+        else:
+            table, foreign_key = _PERMISSION_RULE_TABLES[normalized_subject_type]
+            cursor = await connection.execute(
+                f"""
+                SELECT permission, effect, created_at, updated_at
+                FROM {table}
+                WHERE {foreign_key}=? AND permission=?
+                """,
+                (subject_id, normalized_permission),
+            )
+        before = await cursor.fetchone()
+        if before is None:
+            raise HTTPException(404, "Regra de permissão não encontrada.")
+        await connection.execute(
+            f"DELETE FROM {table} WHERE {foreign_key}=? AND permission=?",
+            (subject_id, normalized_permission),
+        )
+        bumped = await _bump_guild_authorization_versions(connection, actor.guild_id)
+        await services.audit.record(
+            actor.guild_id,
+            "DISCORD_PERMISSION_RULE_REMOVED",
+            actor_id=actor.discord_id,
+            target_id=subject_id,
+            before=plain(before),
+            after={
+                "subject_type": normalized_subject_type,
+                "subject_id": subject_id,
+                "subject_name": str(subject["name"]),
+                "permission": normalized_permission,
+                "authorization_versions_bumped": bumped,
+                "request_id": actor.correlation_id,
+            },
+            connection=connection,
+        )
+    await services.permissions.invalidate(actor.guild_id)
+    return {
+        "removed": True,
+        "subject_type": normalized_subject_type,
+        "subject_id": subject_id,
+        "permission": normalized_permission,
+        "authorization_versions_bumped": bumped,
+    }
+
+
+@app.get("/v1/discord/role-mappings")
+async def discord_role_mappings(request: Request, actor: Actor) -> Any:
+    require_permission(actor, "identity.configure")
+    services = request.app.state.services
+    mappings, roles, ranks, positions, profiles = await asyncio.gather(
+        services.database.fetchall(
+            """
+            SELECT drm.*, rr.name AS discord_role_name,
+                   r.name AS rank_name,
+                   fp.code AS position_code, fp.name AS position_name,
+                   ap.code AS access_profile_code, ap.name AS access_profile_name
+            FROM discord_role_mappings drm
+            LEFT JOIN discord_resource_registry rr
+              ON rr.guild_id=drm.guild_id AND rr.resource_id=drm.discord_role_id
+             AND rr.resource_type='ROLE' AND rr.active=1
+            LEFT JOIN ranks r ON r.id=drm.rank_id
+            LEFT JOIN functional_positions fp ON fp.id=drm.position_id
+            LEFT JOIN access_profiles ap ON ap.id=drm.access_profile_id
+            WHERE drm.guild_id=?
+            ORDER BY drm.enabled DESC, drm.priority DESC, drm.id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT resource_id AS id, name, position
+            FROM discord_resource_registry
+            WHERE guild_id=? AND resource_type='ROLE' AND active=1
+            ORDER BY position DESC, resource_id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT id, name, prefix, level, discord_role_id, active
+            FROM ranks WHERE guild_id=? ORDER BY active DESC, level DESC, id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT fp.id, fp.code, fp.name, fp.priority, fp.is_primary_candidate,
+                   fp.enabled, ap.code AS access_profile
+            FROM functional_positions fp
+            LEFT JOIN access_profiles ap ON ap.id=fp.access_profile_id
+            WHERE fp.guild_id=? ORDER BY fp.enabled DESC, fp.priority DESC, fp.id
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT id, code, name, priority, enabled
+            FROM access_profiles WHERE guild_id=?
+            ORDER BY enabled DESC, priority DESC, id
+            """,
+            (actor.guild_id,),
+        ),
+    )
+    return plain(
+        {
+            "mappings": mappings,
+            "roles": roles,
+            "ranks": ranks,
+            "positions": positions,
+            "access_profiles": profiles,
+            "summary": {
+                "total": len(mappings),
+                "enabled": sum(bool(row["enabled"]) for row in mappings),
+                "available_roles": len(roles),
+            },
+        }
+    )
+
+
+@app.put("/v1/discord/role-mappings")
+async def upsert_discord_role_mapping(
+    request: Request,
+    body: DiscordRoleMappingBody,
+    actor: Actor,
+) -> Any:
+    require_permission(actor, "identity.configure")
+    services = request.app.state.services
+    mapping_type = body.mapping_type.strip().upper()
+    allowed_types = {"RANK", "POSITION", "QUALIFICATION", "SYSTEM", "COSMETIC", "ACCESS"}
+    if mapping_type not in allowed_types:
+        raise HTTPException(422, "Tipo de mapeamento Discord inválido.")
+    internal_code = body.internal_code.strip().upper().replace("-", "_").replace(" ", "_")
+    if not re.fullmatch(r"[A-Z0-9_:.]{2,80}", internal_code):
+        raise HTTPException(422, "Identificador interno inválido.")
+    role = await services.database.fetchone(
+        """
+        SELECT name FROM discord_resource_registry
+        WHERE guild_id=? AND resource_id=? AND resource_type='ROLE' AND active=1
+        """,
+        (actor.guild_id, body.discord_role_id),
+    )
+    if not role:
+        raise HTTPException(422, "Cargo não encontrado no snapshot atual do Discord.")
+
+    if mapping_type == "RANK":
+        if body.rank_id is None or any(
+            value is not None for value in (body.position_id, body.access_profile_id)
+        ):
+            raise HTTPException(422, "Mapeamento RANK exige somente uma patente.")
+    elif mapping_type == "POSITION":
+        if body.position_id is None or body.rank_id is not None:
+            raise HTTPException(422, "Mapeamento POSITION exige uma função válida.")
+    elif mapping_type == "ACCESS":
+        if body.access_profile_id is None or any(
+            value is not None for value in (body.rank_id, body.position_id)
+        ):
+            raise HTTPException(422, "Mapeamento ACCESS exige somente um perfil de acesso.")
+    elif any(value is not None for value in (body.rank_id, body.position_id, body.access_profile_id)):
+        raise HTTPException(422, "Este tipo não aceita patente, função ou perfil de acesso.")
+    if mapping_type != "POSITION" and body.is_primary_position_candidate:
+        raise HTTPException(422, "Somente POSITION pode ser candidato a cargo principal.")
+
+    if body.rank_id is not None:
+        rank = await services.database.fetchone(
+            "SELECT id FROM ranks WHERE guild_id=? AND id=?",
+            (actor.guild_id, body.rank_id),
+        )
+        if not rank:
+            raise HTTPException(422, "Patente não pertence a esta guild.")
+    if body.position_id is not None:
+        position = await services.database.fetchone(
+            "SELECT id FROM functional_positions WHERE guild_id=? AND id=?",
+            (actor.guild_id, body.position_id),
+        )
+        if not position:
+            raise HTTPException(422, "Função não pertence a esta guild.")
+    if body.access_profile_id is not None:
+        profile = await services.database.fetchone(
+            "SELECT id FROM access_profiles WHERE guild_id=? AND id=?",
+            (actor.guild_id, body.access_profile_id),
+        )
+        if not profile:
+            raise HTTPException(422, "Perfil de acesso não pertence a esta guild.")
+
+    now = utc_now_ms()
+    async with services.database.transaction() as connection:
+        cursor = await connection.execute(
+            """
+            SELECT * FROM discord_role_mappings
+            WHERE guild_id=? AND discord_role_id=? AND mapping_type=?
+            """,
+            (actor.guild_id, body.discord_role_id, mapping_type),
+        )
+        before = await cursor.fetchone()
+        if mapping_type == "RANK":
+            assert body.rank_id is not None
+            await services.settings.set_rank_role_mapping(
+                actor.guild_id,
+                body.rank_id,
+                body.discord_role_id,
+                actor.discord_id,
+                enabled=body.enabled,
+                connection=connection,
+            )
+            # RANK still accepts presentation metadata in the canonical editor;
+            # the settings adapter first guarantees the one-to-one invariant.
+            await connection.execute(
+                """
+                UPDATE discord_role_mappings
+                SET internal_code=?, display_name=?, priority=?, updated_at=?
+                WHERE guild_id=? AND discord_role_id=? AND mapping_type='RANK'
+                """,
+                (
+                    internal_code,
+                    body.display_name.strip(),
+                    body.priority,
+                    now,
+                    actor.guild_id,
+                    body.discord_role_id,
+                ),
+            )
+        else:
+            await connection.execute(
+                """
+                INSERT INTO discord_role_mappings(
+                    guild_id, discord_role_id, mapping_type, internal_code, display_name,
+                    priority, rank_id, position_id, access_profile_id,
+                    is_primary_position_candidate, enabled, created_at, updated_at, created_by
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, discord_role_id, mapping_type) DO UPDATE SET
+                    internal_code=excluded.internal_code,
+                    display_name=excluded.display_name,
+                    priority=excluded.priority,
+                    rank_id=excluded.rank_id,
+                    position_id=excluded.position_id,
+                    access_profile_id=excluded.access_profile_id,
+                    is_primary_position_candidate=excluded.is_primary_position_candidate,
+                    enabled=excluded.enabled,
+                    updated_at=excluded.updated_at,
+                    created_by=excluded.created_by
+                """,
+                (
+                    actor.guild_id,
+                    body.discord_role_id,
+                    mapping_type,
+                    internal_code,
+                    body.display_name.strip(),
+                    body.priority,
+                    body.rank_id,
+                    body.position_id,
+                    body.access_profile_id,
+                    int(body.is_primary_position_candidate),
+                    int(body.enabled),
+                    now,
+                    now,
+                    actor.discord_id,
+                ),
+            )
+        cursor = await connection.execute(
+            """
+            SELECT * FROM discord_role_mappings
+            WHERE guild_id=? AND discord_role_id=? AND mapping_type=?
+            """,
+            (actor.guild_id, body.discord_role_id, mapping_type),
+        )
+        after = await cursor.fetchone()
+        reconciliation = await _enqueue_identity_reconciliation(
+            connection,
+            guild_id=actor.guild_id,
+            requested_by=actor.discord_id,
+            mode="APPLY",
+            source="ROLE_MAPPING_CHANGED",
+        )
+        await services.audit.record(
+            actor.guild_id,
+            "DISCORD_ROLE_MAPPING_CONFIGURED",
+            actor_id=actor.discord_id,
+            before=plain(before),
+            after={
+                **plain(after),
+                "discord_role_name": role["name"],
+                "request_id": actor.correlation_id,
+            },
+            connection=connection,
+        )
+    await services.permissions.invalidate(actor.guild_id)
+    return plain({"mapping": after, "reconciliation": reconciliation})
+
+
+@app.delete("/v1/discord/role-mappings/{mapping_id}")
+async def disable_discord_role_mapping(
+    request: Request, mapping_id: int, actor: Actor
+) -> Any:
+    require_permission(actor, "identity.configure")
+    services = request.app.state.services
+    now = utc_now_ms()
+    async with services.database.transaction() as connection:
+        cursor = await connection.execute(
+            "SELECT * FROM discord_role_mappings WHERE guild_id=? AND id=?",
+            (actor.guild_id, mapping_id),
+        )
+        before = await cursor.fetchone()
+        if not before:
+            raise HTTPException(404, "Mapeamento Discord não encontrado.")
+        if (
+            before["mapping_type"] == "RANK"
+            and before["rank_id"] is not None
+            and bool(before["enabled"])
+        ):
+            await services.settings.set_rank_role_mapping(
+                actor.guild_id,
+                int(before["rank_id"]),
+                None,
+                actor.discord_id,
+                enabled=False,
+                connection=connection,
+            )
+        else:
+            await connection.execute(
+                "UPDATE discord_role_mappings SET enabled=0, updated_at=? WHERE id=?",
+                (now, mapping_id),
+            )
+        reconciliation = await _enqueue_identity_reconciliation(
+            connection,
+            guild_id=actor.guild_id,
+            requested_by=actor.discord_id,
+            mode="APPLY",
+            source="ROLE_MAPPING_DISABLED",
+        )
+        await services.audit.record(
+            actor.guild_id,
+            "DISCORD_ROLE_MAPPING_DISABLED",
+            actor_id=actor.discord_id,
+            before=plain(before),
+            after={
+                "id": mapping_id,
+                "enabled": False,
+                "request_id": actor.correlation_id,
+            },
+            connection=connection,
+        )
+    await services.permissions.invalidate(actor.guild_id)
+    return {"mapping_id": mapping_id, "enabled": False, "reconciliation": reconciliation}
+
+
+@app.get("/v1/discord/identity/status")
+async def discord_identity_status(request: Request, actor: Actor) -> Any:
+    require_permission(actor, "identity.reconcile")
+    services = request.app.state.services
+    counts, summary, pending, jobs = await asyncio.gather(
+        services.database.fetchall(
+            """
+            SELECT identity_sync_status AS status, COUNT(*) AS total
+            FROM members WHERE guild_id=? GROUP BY identity_sync_status ORDER BY status
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchone(
+            """
+            SELECT COUNT(*) AS members,
+                   SUM(CASE WHEN discord_present=1 THEN 1 ELSE 0 END) AS discord_present,
+                   SUM(CASE WHEN identity_sync_status='SYNCED' THEN 1 ELSE 0 END)
+                       AS synced_members,
+                   SUM(CASE WHEN identity_sync_status='REVIEW_REQUIRED' THEN 1 ELSE 0 END)
+                       AS divergences,
+                   SUM(CASE WHEN identity_sync_status='ERROR' THEN 1 ELSE 0 END)
+                       AS failures,
+                   SUM(CASE WHEN discord_present=0 THEN 1 ELSE 0 END) AS discord_absent,
+                   MAX(discord_roles_synced_at) AS last_synced_at,
+                   MAX(authorization_version) AS latest_authorization_version
+            FROM members WHERE guild_id=?
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchone(
+            """
+            SELECT COUNT(*) AS total
+            FROM web_action_outbox
+            WHERE guild_id=? AND action_type IN ('IDENTITY_SYNC','IDENTITY_RECONCILE_BULK')
+              AND status IN ('PENDING','PROCESSING')
+            """,
+            (actor.guild_id,),
+        ),
+        services.database.fetchall(
+            """
+            SELECT id, mode, status, requested_by, source_job_id, correlation_id,
+                   total_members, unchanged_members, divergent_positions,
+                   divergent_ranks, review_required, failed_members,
+                   created_at, started_at, completed_at, last_error
+            FROM identity_reconciliation_jobs
+            WHERE guild_id=? ORDER BY created_at DESC, id DESC LIMIT 20
+            """,
+            (actor.guild_id,),
+        ),
+    )
+    summary_payload = plain(summary) if summary else {}
+    summary_payload.update(
+        {
+            "last_sync_at": summary_payload.get("last_synced_at"),
+            "pending_queue": int(pending["total"] if pending else 0),
+            "pending_jobs": int(pending["total"] if pending else 0),
+            "running_job_id": next(
+                (
+                    int(job["id"])
+                    for job in jobs
+                    if str(job["status"]) in {"PENDING", "PROCESSING"}
+                ),
+                None,
+            ),
+        }
+    )
+    return plain(
+        {
+            "summary": summary_payload,
+            "sync_status_counts": counts,
+            "pending_actions": int(pending["total"] if pending else 0),
+            "recent_jobs": jobs,
+        }
+    )
+
+
+@app.post("/v1/discord/identity/sync/{discord_id}")
+async def sync_discord_identity(
+    request: Request, discord_id: int, actor: Actor
+) -> Any:
+    require_permission(actor, "identity.reconcile")
+    services = request.app.state.services
+    now = utc_now_ms()
+    async with services.database.transaction() as connection:
+        cursor = await connection.execute(
+            "SELECT id FROM members WHERE guild_id=? AND discord_id=?",
+            (actor.guild_id, discord_id),
+        )
+        member = await cursor.fetchone()
+        if not member:
+            raise HTTPException(404, "Membro não encontrado.")
+        cursor = await connection.execute(
+            """
+            SELECT correlation_id, status FROM web_action_outbox
+            WHERE guild_id=? AND action_type='IDENTITY_SYNC' AND target_discord_id=?
+              AND status IN ('PENDING','PROCESSING')
+            ORDER BY created_at DESC LIMIT 1
+            """,
+            (actor.guild_id, discord_id),
+        )
+        existing = await cursor.fetchone()
+        if existing:
+            return {
+                "discord_id": discord_id,
+                "status": existing["status"],
+                "correlation_id": existing["correlation_id"],
+                "deduplicated": True,
+            }
+        correlation_id = str(uuid.uuid4())
+        await connection.execute(
+            """
+            INSERT INTO web_action_outbox(
+                guild_id, action_type, target_discord_id, payload_json,
+                requested_by, correlation_id, status, available_at, created_at
+            ) VALUES (?, 'IDENTITY_SYNC', ?, ?, ?, ?, 'PENDING', ?, ?)
+            """,
+            (
+                actor.guild_id,
+                discord_id,
+                json.dumps({"source": "PANEL_ACTION"}),
+                actor.discord_id,
+                correlation_id,
+                now,
+                now,
+            ),
+        )
+        await services.audit.record(
+            actor.guild_id,
+            "DISCORD_IDENTITY_SYNC_REQUESTED",
+            actor_id=actor.discord_id,
+            target_id=discord_id,
+            after={
+                "source": "PANEL_ACTION",
+                "correlation_id": correlation_id,
+                "request_id": actor.correlation_id,
+            },
+            connection=connection,
+        )
+    return {
+        "discord_id": discord_id,
+        "status": "PENDING",
+        "correlation_id": correlation_id,
+        "deduplicated": False,
+    }
+
+
+@app.post("/v1/discord/reconciliation/preview")
+@app.post("/v1/discord/identity/reconciliation/preview")
+async def preview_discord_identity_reconciliation(request: Request, actor: Actor) -> Any:
+    require_permission(actor, "identity.reconcile")
+    services = request.app.state.services
+    async with services.database.transaction() as connection:
+        job = await _enqueue_identity_reconciliation(
+            connection,
+            guild_id=actor.guild_id,
+            requested_by=actor.discord_id,
+            mode="PREVIEW",
+            source="PANEL_ACTION",
+        )
+        await services.audit.record(
+            actor.guild_id,
+            "DISCORD_IDENTITY_RECONCILIATION_PREVIEW_REQUESTED",
+            actor_id=actor.discord_id,
+            after={**job, "request_id": actor.correlation_id},
+            connection=connection,
+        )
+    return job
+
+
+@app.post("/v1/discord/reconciliation/apply")
+@app.post("/v1/discord/identity/reconciliation/apply")
+async def apply_discord_identity_reconciliation(
+    request: Request,
+    body: IdentityReconciliationApplyBody,
+    actor: Actor,
+) -> Any:
+    require_permission(actor, "identity.reconcile")
+    services = request.app.state.services
+    preview = await services.database.fetchone(
+        """
+        SELECT id, mode, status FROM identity_reconciliation_jobs
+        WHERE guild_id=? AND id=?
+        """,
+        (actor.guild_id, body.preview_job_id),
+    )
+    if not preview:
+        raise HTTPException(404, "Preview de reconciliação não encontrado.")
+    if preview["mode"] != "PREVIEW" or preview["status"] != "COMPLETED":
+        raise HTTPException(409, "O preview precisa estar concluído antes da aplicação.")
+    duplicate = await services.database.fetchone(
+        """
+        SELECT id, status FROM identity_reconciliation_jobs
+        WHERE guild_id=? AND mode='APPLY' AND source_job_id=?
+        ORDER BY id DESC LIMIT 1
+        """,
+        (actor.guild_id, body.preview_job_id),
+    )
+    if duplicate:
+        raise HTTPException(409, "Este preview já possui uma aplicação registrada.")
+    try:
+        async with services.database.transaction() as connection:
+            job = await _enqueue_identity_reconciliation(
+                connection,
+                guild_id=actor.guild_id,
+                requested_by=actor.discord_id,
+                mode="APPLY",
+                source="PANEL_ACTION",
+                source_job_id=body.preview_job_id,
+            )
+            await services.audit.record(
+                actor.guild_id,
+                "DISCORD_IDENTITY_RECONCILIATION_APPLY_REQUESTED",
+                actor_id=actor.discord_id,
+                before={"preview_job_id": body.preview_job_id},
+                after={**job, "request_id": actor.correlation_id},
+                connection=connection,
+            )
+    except sqlite3.IntegrityError as exc:
+        if "identity_reconciliation_jobs.source_job_id" not in str(exc):
+            raise
+        raise HTTPException(409, "Este preview já possui uma aplicação registrada.") from exc
+    return job
+
+
+@app.get("/v1/discord/reconciliations/{job_id}")
+@app.get("/v1/discord/identity/reconciliations/{job_id}")
+async def discord_identity_reconciliation(
+    request: Request, job_id: int, actor: Actor
+) -> Any:
+    require_permission(actor, "identity.reconcile")
+    services = request.app.state.services
+    job = await services.database.fetchone(
+        """
+        SELECT id, mode, status, requested_by, source_job_id, correlation_id,
+               total_members, unchanged_members, divergent_positions,
+               divergent_ranks, review_required, failed_members,
+               created_at, started_at, completed_at, last_error
+        FROM identity_reconciliation_jobs WHERE guild_id=? AND id=?
+        """,
+        (actor.guild_id, job_id),
+    )
+    if not job:
+        raise HTTPException(404, "Reconciliação não encontrada.")
+    items = await services.database.fetchall(
+        """
+        SELECT member_id, discord_id, result, before_json, after_json, error, created_at
+        FROM identity_reconciliation_job_items
+        WHERE job_id=? ORDER BY id LIMIT 500
+        """,
+        (job_id,),
+    )
+    payload_items = []
+    for item in items:
+        payload = plain(item)
+        for key in ("before_json", "after_json"):
+            try:
+                payload[key.removesuffix("_json")] = json.loads(payload.pop(key) or "{}")
+            except json.JSONDecodeError:
+                payload[key.removesuffix("_json")] = {}
+        payload_items.append(payload)
+    return plain({"job": job, "items": payload_items})
 
 
 @app.get("/v1/qualifications")
@@ -1517,21 +2692,19 @@ async def upsert_rbac_binding(
     )
     if not resource:
         raise HTTPException(422, "O cargo selecionado não existe no snapshot atual do Discord.")
-    now = int(time.time() * 1000)
     async with services.database.transaction() as connection:
         cursor = await connection.execute(
             "SELECT * FROM rbac_bindings WHERE guild_id=? AND role_id=?",
             (actor.guild_id, body.role_id),
         )
         before = await cursor.fetchone()
-        await connection.execute(
-            """
-            INSERT INTO rbac_bindings(guild_id, role_id, profile, created_at, created_by)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, role_id) DO UPDATE SET
-                profile=excluded.profile, created_by=excluded.created_by
-            """,
-            (actor.guild_id, body.role_id, profile.value, now, actor.discord_id),
+        reconciliation = await services.settings.bind_role(
+            actor.guild_id,
+            body.role_id,
+            profile,
+            actor.discord_id,
+            "LEGACY_RBAC_ADAPTER_CHANGED",
+            connection=connection,
         )
         await services.audit.record(
             actor.guild_id,
@@ -1542,10 +2715,16 @@ async def upsert_rbac_binding(
                 "role_id": body.role_id,
                 "role_name": resource["name"],
                 "profile": profile.value,
+                "request_id": actor.correlation_id,
             },
             connection=connection,
         )
-    return {"role_id": body.role_id, "profile": profile.value}
+    await services.permissions.invalidate(actor.guild_id)
+    return {
+        "role_id": body.role_id,
+        "profile": profile.value,
+        "reconciliation": reconciliation,
+    }
 
 
 @app.delete("/v1/settings/rbac-bindings/{role_id}")
@@ -1554,24 +2733,35 @@ async def delete_rbac_binding(request: Request, role_id: int, actor: Actor) -> A
     services = request.app.state.services
     async with services.database.transaction() as connection:
         cursor = await connection.execute(
-            "SELECT * FROM rbac_bindings WHERE guild_id=? AND role_id=?",
+            """
+            SELECT drm.*, b.profile AS legacy_profile
+            FROM discord_role_mappings drm
+            LEFT JOIN rbac_bindings b
+              ON b.guild_id=drm.guild_id AND b.role_id=drm.discord_role_id
+            WHERE drm.guild_id=? AND drm.discord_role_id=? AND drm.mapping_type='ACCESS'
+            """,
             (actor.guild_id, role_id),
         )
         before = await cursor.fetchone()
         if not before:
             raise HTTPException(404, "Vínculo RBAC não encontrado.")
-        await connection.execute(
-            "DELETE FROM rbac_bindings WHERE guild_id=? AND role_id=?",
-            (actor.guild_id, role_id),
+        reconciliation = await services.settings.unbind_role(
+            actor.guild_id,
+            role_id,
+            actor.discord_id,
+            "LEGACY_RBAC_ADAPTER_REMOVED",
+            connection=connection,
         )
         await services.audit.record(
             actor.guild_id,
             "WEB_RBAC_BINDING_REMOVED",
             actor_id=actor.discord_id,
             before=plain(before),
+            after={"role_id": role_id, "request_id": actor.correlation_id},
             connection=connection,
         )
-    return {"role_id": role_id, "removed": True}
+    await services.permissions.invalidate(actor.guild_id)
+    return {"role_id": role_id, "removed": True, "reconciliation": reconciliation}
 
 
 @app.patch("/v1/settings/general")
@@ -1685,11 +2875,13 @@ async def update_rank_setting(
     actor: Actor,
 ) -> Any:
     require_permission(actor, "settings.manage")
-    profile = body.rbac_profile.upper()
-    if profile not in {"MEMBRO", "GRADUADO", "INSTRUTOR", "COMANDO", "ADMINISTRADOR"}:
-        raise HTTPException(422, "Perfil RBAC inválido.")
+    services = request.app.state.services
+    try:
+        profile = RbacProfile(body.rbac_profile.upper()).value
+    except ValueError as exc:
+        raise HTTPException(422, "Perfil RBAC inválido.") from exc
     if body.discord_role_id is not None:
-        resource = await request.app.state.services.database.fetchone(
+        resource = await services.database.fetchone(
             """
             SELECT 1 FROM discord_resource_registry
             WHERE guild_id=? AND resource_id=? AND resource_type='ROLE' AND active=1
@@ -1698,7 +2890,7 @@ async def update_rank_setting(
         )
         if not resource:
             raise HTTPException(422, "O cargo selecionado não existe no snapshot atual.")
-    async with request.app.state.services.database.transaction() as connection:
+    async with services.database.transaction() as connection:
         cursor = await connection.execute(
             "SELECT * FROM ranks WHERE guild_id=? AND id=?", (actor.guild_id, rank_id)
         )
@@ -1707,29 +2899,51 @@ async def update_rank_setting(
             raise HTTPException(404, "Patente não encontrada.")
         await connection.execute(
             """
-            UPDATE ranks SET name=?, prefix=?, level=?, discord_role_id=?,
+            UPDATE ranks SET name=?, prefix=?, level=?,
                 rbac_profile=?, active=? WHERE guild_id=? AND id=?
             """,
             (
                 body.name.strip(),
                 body.prefix.strip(),
                 body.level,
-                body.discord_role_id,
                 profile,
                 int(body.active),
                 actor.guild_id,
                 rank_id,
             ),
         )
-        await request.app.state.services.audit.record(
+        await services.settings.set_rank_role_mapping(
+            actor.guild_id,
+            rank_id,
+            body.discord_role_id,
+            actor.discord_id,
+            enabled=body.active,
+            connection=connection,
+        )
+        cursor = await connection.execute(
+            "SELECT * FROM ranks WHERE guild_id=? AND id=?", (actor.guild_id, rank_id)
+        )
+        after = await cursor.fetchone()
+        reconciliation = await _enqueue_identity_reconciliation(
+            connection,
+            guild_id=actor.guild_id,
+            requested_by=actor.discord_id,
+            mode="APPLY",
+            source="LEGACY_RANK_ADAPTER_CHANGED",
+        )
+        await services.audit.record(
             actor.guild_id,
             "WEB_RANK_SETTING_CHANGED",
             actor_id=actor.discord_id,
             before=plain(before),
-            after=body.model_dump(),
+            after={
+                **plain(after),
+                "request_id": actor.correlation_id,
+            },
             connection=connection,
         )
-    return body.model_dump()
+    await services.permissions.invalidate(actor.guild_id)
+    return plain({"rank": after, "reconciliation": reconciliation})
 
 
 @app.post("/v1/maintenance/{module_key}")
@@ -2462,12 +3676,14 @@ async def recruitment_ai_feedback(
 async def sync_status(request: Request, correlation_id: str, actor: Actor) -> Any:
     row = await request.app.state.services.database.fetchone(
         """
-        SELECT correlation_id, action_type, target_discord_id, status, attempts,
-               created_at, processed_at, last_error
+        SELECT correlation_id, action_type, target_discord_id, requested_by,
+               status, attempts, created_at, processed_at, last_error
         FROM web_action_outbox WHERE guild_id=? AND correlation_id=?
         """,
         (actor.guild_id, correlation_id),
     )
     if not row:
+        raise HTTPException(404, "Sincronização não encontrada.")
+    if int(row["requested_by"]) != actor.discord_id and not actor.can("identity.reconcile"):
         raise HTTPException(404, "Sincronização não encontrada.")
     return plain(row)

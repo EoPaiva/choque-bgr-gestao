@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 
 import aiosqlite
@@ -372,11 +373,19 @@ class MemberService:
                         INSERT INTO web_action_outbox(
                             guild_id, action_type, target_discord_id, payload_json,
                             requested_by, correlation_id, available_at, created_at
-                        ) VALUES (?, 'MEMBER_SYNC', ?, '{}', ?, ?, ?, ?)
+                        ) VALUES (?, 'MEMBER_SYNC', ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             application["guild_id"],
                             application["discord_id"],
+                            json.dumps(
+                                {
+                                    "source": "REGISTRATION",
+                                    "flow": "MEMBER_APPLICATION",
+                                    "member_application_id": int(application["id"]),
+                                },
+                                ensure_ascii=False,
+                            ),
                             reviewer_id,
                             str(uuid.uuid4()),
                             now,

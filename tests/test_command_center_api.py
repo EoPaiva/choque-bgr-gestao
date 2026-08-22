@@ -16,7 +16,9 @@ from choque.audit import AuditService
 from choque.config import Branding
 from choque.database import Database
 from choque.members import MemberService
+from choque.rbac import PermissionService
 from choque.recruitment import RecruitmentService
+from choque.settings import SettingsService
 from command_center.app import app, validate_security_configuration
 
 GUILD_ID = 8123
@@ -82,7 +84,7 @@ async def _seed_database(path: Path) -> dict[str, int]:
             rank_id=command_rank,
             actor_id=ADMIN_DISCORD_ID,
         )
-        await members.create_or_update(
+        instructor = await members.create_or_update(
             GUILD_ID,
             INSTRUCTOR_DISCORD_ID,
             discord_nick="Instrutor de teste",
@@ -92,6 +94,76 @@ async def _seed_database(path: Path) -> dict[str, int]:
             rank_id=instructor_rank,
             actor_id=ADMIN_DISCORD_ID,
         )
+        permissions = PermissionService(SettingsService(database))
+        await permissions.ensure_defaults(GUILD_ID)
+        profile_rows = await database.fetchall(
+            """
+            SELECT id, code FROM access_profiles
+            WHERE guild_id=? AND code IN ('MEMBRO', 'INSTRUTOR', 'COMANDO')
+            """,
+            (GUILD_ID,),
+        )
+        profile_ids = {
+            str(row["code"]): int(row["id"])
+            for row in profile_rows
+        }
+        synced_identities = (
+            (member, "MEMBRO", 9_301),
+            (admin, "COMANDO", 9_302),
+            (instructor, "INSTRUTOR", 9_303),
+        )
+        for identity, profile_code, source_role_id in synced_identities:
+            profile_id = profile_ids[profile_code]
+            mapping_id = await database.execute(
+                """
+                INSERT INTO discord_role_mappings(
+                    guild_id, discord_role_id, mapping_type, internal_code,
+                    display_name, priority, access_profile_id, enabled,
+                    created_at, updated_at, created_by
+                ) VALUES (?, ?, 'ACCESS', ?, ?, 0, ?, 1, ?, ?, ?)
+                """,
+                (
+                    GUILD_ID,
+                    source_role_id,
+                    f"TEST_{profile_code}_ACCESS",
+                    f"Perfil {profile_code} de teste",
+                    profile_id,
+                    now,
+                    now,
+                    ADMIN_DISCORD_ID,
+                ),
+            )
+            await database.execute(
+                """
+                INSERT INTO member_access_profiles(
+                    member_id, access_profile_id, source_mapping_id,
+                    source_role_id, assigned_at, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    identity["id"],
+                    profile_id,
+                    mapping_id,
+                    source_role_id,
+                    now,
+                    now,
+                ),
+            )
+            await database.execute(
+                """
+                UPDATE members
+                SET access_profile_id=?, identity_sync_status='SYNCED',
+                    identity_sync_error=NULL, discord_present=1,
+                    discord_roles_synced_at=?, discord_roles_hash=?
+                WHERE id=?
+                """,
+                (
+                    profile_id,
+                    now,
+                    hashlib.sha256(str(source_role_id).encode()).hexdigest(),
+                    identity["id"],
+                ),
+            )
         recruitment = RecruitmentService(
             database,
             audit,
@@ -410,6 +482,7 @@ def test_signed_requests_block_replay_and_tampering(api_client, monkeypatch) -> 
 def test_security_lockdown_session_revocation_and_mass_assignment(api_client, monkeypatch) -> None:
     client, _, _ = api_client
     monkeypatch.delenv("COMMAND_CENTER_ALLOW_LEGACY_AUTH")
+    member_session_issued_at = int(time.time()) - 1
     revoke_body = json.dumps(
         {
             "discord_id": MEMBER_DISCORD_ID,
@@ -432,7 +505,12 @@ def test_security_lockdown_session_revocation_and_mass_assignment(api_client, mo
     assert revoked.status_code == 200
     denied = client.get(
         "/v1/context",
-        headers=_signed_headers("GET", "/v1/context", discord_id=MEMBER_DISCORD_ID),
+        headers=_signed_headers(
+            "GET",
+            "/v1/context",
+            discord_id=MEMBER_DISCORD_ID,
+            issued_at=member_session_issued_at,
+        ),
     )
     assert denied.status_code == 401
 
@@ -783,3 +861,484 @@ def test_recruitment_ai_configuration_is_command_only_and_never_exposes_secret(
     )
     assert disabled.status_code == 200
     assert unavailable.status_code == 422
+
+
+def test_context_uses_live_permission_service_and_revokes_stale_session(api_client) -> None:
+    client, database_path, _ = api_client
+    headers = _headers(INSTRUCTOR_DISCORD_ID)
+
+    before = client.get("/v1/context", headers=headers)
+    allowed = client.get("/v1/admin/recruitment/applications", headers=headers)
+    assert before.status_code == 200
+    assert before.json()["access"]["profile"] == "INSTRUTOR"
+    assert "recruitment.view" in before.json()["access"]["permissions"]
+    assert allowed.status_code == 200
+
+    connection = sqlite3.connect(database_path)
+    try:
+        member_rank = connection.execute(
+            "SELECT id FROM ranks WHERE guild_id=? AND name='Recruta'",
+            (GUILD_ID,),
+        ).fetchone()[0]
+        connection.execute(
+            """
+            UPDATE members
+            SET rank_id=?, access_profile_id=NULL,
+                authorization_version=authorization_version+1
+            WHERE guild_id=? AND discord_id=?
+            """,
+            (member_rank, GUILD_ID, INSTRUCTOR_DISCORD_ID),
+        )
+        connection.execute(
+            """
+            DELETE FROM member_access_profiles
+            WHERE member_id=(
+                SELECT id FROM members WHERE guild_id=? AND discord_id=?
+            )
+            """,
+            (GUILD_ID, INSTRUCTOR_DISCORD_ID),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    after = client.get("/v1/me", headers=headers)
+    denied = client.get("/v1/admin/recruitment/applications", headers=headers)
+    assert after.status_code == 200
+    assert after.json()["access"]["profile"] == "MEMBRO"
+    assert after.json()["authorization_version"] == before.json()["authorization_version"] + 1
+    assert "recruitment.view" not in after.json()["permissions"]
+    assert denied.status_code == 403
+
+
+def test_discord_permission_rules_are_live_versioned_and_audited(api_client) -> None:
+    client, database_path, seeded = api_client
+    admin_headers = _headers(ADMIN_DISCORD_ID)
+    member_headers = _headers(MEMBER_DISCORD_ID)
+
+    denied_get = client.get("/v1/discord/permissions", headers=member_headers)
+    denied_put = client.put(
+        "/v1/discord/permissions",
+        headers=member_headers,
+        json={
+            "subject_type": "MEMBER",
+            "subject_id": seeded["member_id"],
+            "permission": "shift.start",
+            "effect": "DENY",
+            "reason": "Teste sem autorização",
+        },
+    )
+    assert denied_get.status_code == 403
+    assert denied_put.status_code == 403
+
+    initial = client.get("/v1/discord/permissions", headers=admin_headers)
+    assert initial.status_code == 200, initial.text
+    assert set(initial.json()) == {
+        "catalog",
+        "profiles",
+        "ranks",
+        "positions",
+        "members",
+        "rules",
+        "summary",
+    }
+    assert "shift.start" in initial.json()["catalog"]
+    member_profile = next(
+        profile for profile in initial.json()["profiles"] if profile["code"] == "MEMBRO"
+    )
+    assert isinstance(member_profile["enabled"], bool)
+    assert {
+        "id",
+        "discord_id",
+        "mta_nick",
+        "status",
+    } == set(initial.json()["members"][0])
+
+    connection = sqlite3.connect(database_path)
+    try:
+        versions_before = dict(
+            connection.execute(
+                """
+                SELECT id, authorization_version
+                FROM members WHERE guild_id=? ORDER BY id
+                """,
+                (GUILD_ID,),
+            ).fetchall()
+        )
+    finally:
+        connection.close()
+    member_count = len(versions_before)
+
+    custom_permission = "operations.custom.qa"
+    custom = client.put(
+        "/v1/discord/permissions",
+        headers=admin_headers,
+        json={
+            "subject_type": "profile",
+            "subject_id": member_profile["id"],
+            "permission": custom_permission,
+            "effect": "grant",
+        },
+    )
+    assert custom.status_code == 200, custom.text
+    assert custom.json() == {
+        "rule": {
+            "subject_type": "PROFILE",
+            "subject_id": member_profile["id"],
+            "subject_name": member_profile["name"],
+            "permission": custom_permission,
+            "effect": "GRANT",
+            "reason": None,
+            "updated_at": custom.json()["rule"]["updated_at"],
+        },
+        "authorization_versions_bumped": member_count,
+    }
+
+    deny = client.put(
+        "/v1/discord/permissions",
+        headers=admin_headers,
+        json={
+            "subject_type": "MEMBER",
+            "subject_id": seeded["member_id"],
+            "permission": "shift.start",
+            "effect": "DENY",
+            "reason": "Restrição individual controlada em QA",
+        },
+    )
+    assert deny.status_code == 200, deny.text
+    assert deny.json()["rule"]["effect"] == "DENY"
+    assert deny.json()["rule"]["reason"] == "Restrição individual controlada em QA"
+    assert deny.json()["authorization_versions_bumped"] == member_count
+
+    listing = client.get("/v1/discord/permissions", headers=admin_headers)
+    assert listing.status_code == 200
+    assert custom_permission in listing.json()["catalog"]
+    assert {
+        (rule["subject_type"], rule["subject_id"], rule["permission"], rule["effect"])
+        for rule in listing.json()["rules"]
+    } >= {
+        ("PROFILE", member_profile["id"], custom_permission, "GRANT"),
+        ("MEMBER", seeded["member_id"], "shift.start", "DENY"),
+    }
+    assert listing.json()["summary"]["denies"] >= 1
+
+    invalid_permission = client.put(
+        "/v1/discord/permissions",
+        headers=admin_headers,
+        json={
+            "subject_type": "PROFILE",
+            "subject_id": member_profile["id"],
+            "permission": "permissão inválida",
+            "effect": "GRANT",
+        },
+    )
+    wrong_guild_subject = client.put(
+        "/v1/discord/permissions",
+        headers=admin_headers,
+        json={
+            "subject_type": "RANK",
+            "subject_id": 999_999,
+            "permission": "reports.view",
+            "effect": "GRANT",
+        },
+    )
+    missing_member_reason = client.put(
+        "/v1/discord/permissions",
+        headers=admin_headers,
+        json={
+            "subject_type": "MEMBER",
+            "subject_id": seeded["member_id"],
+            "permission": "reports.view",
+            "effect": "GRANT",
+        },
+    )
+    assert invalid_permission.status_code == 422
+    assert wrong_guild_subject.status_code == 422
+    assert missing_member_reason.status_code == 422
+
+    removed_custom = client.delete(
+        f"/v1/discord/permissions/PROFILE/{member_profile['id']}/{custom_permission}",
+        headers=admin_headers,
+    )
+    removed_deny = client.delete(
+        f"/v1/discord/permissions/MEMBER/{seeded['member_id']}/shift.start",
+        headers=admin_headers,
+    )
+    assert removed_custom.status_code == 200, removed_custom.text
+    assert removed_custom.json() == {
+        "removed": True,
+        "subject_type": "PROFILE",
+        "subject_id": member_profile["id"],
+        "permission": custom_permission,
+        "authorization_versions_bumped": member_count,
+    }
+    assert removed_deny.status_code == 200, removed_deny.text
+    assert removed_deny.json()["authorization_versions_bumped"] == member_count
+
+    connection = sqlite3.connect(database_path)
+    try:
+        versions_after = dict(
+            connection.execute(
+                """
+                SELECT id, authorization_version
+                FROM members WHERE guild_id=? ORDER BY id
+                """,
+                (GUILD_ID,),
+            ).fetchall()
+        )
+        audits = connection.execute(
+            """
+            SELECT action, after_json
+            FROM audit_logs
+            WHERE action IN (
+                'DISCORD_PERMISSION_RULE_CONFIGURED',
+                'DISCORD_PERMISSION_RULE_REMOVED'
+            )
+            ORDER BY id
+            """
+        ).fetchall()
+    finally:
+        connection.close()
+    assert versions_after == {
+        member_id: version + 4 for member_id, version in versions_before.items()
+    }
+    assert [action for action, _ in audits] == [
+        "DISCORD_PERMISSION_RULE_CONFIGURED",
+        "DISCORD_PERMISSION_RULE_CONFIGURED",
+        "DISCORD_PERMISSION_RULE_REMOVED",
+        "DISCORD_PERMISSION_RULE_REMOVED",
+    ]
+    assert all(json.loads(payload)["request_id"] == "command-center-test" for _, payload in audits)
+
+
+def test_discord_mapping_and_reconciliation_endpoints_are_audited(
+    api_client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, database_path, _ = api_client
+    admin_headers = _headers(ADMIN_DISCORD_ID)
+
+    denied = client.get(
+        "/v1/discord/role-mappings", headers=_headers(MEMBER_DISCORD_ID)
+    )
+    assert denied.status_code == 403
+    stale_headers = {
+        **admin_headers,
+        "X-Session-Issued-At": str(int(time.time()) - 7_201),
+    }
+    step_up = client.post(
+        "/v1/discord/reconciliation/preview", headers=stale_headers
+    )
+    assert step_up.status_code == 401
+
+    connection = sqlite3.connect(database_path)
+    try:
+        profile_id = connection.execute(
+            "SELECT id FROM access_profiles WHERE guild_id=? AND code='INSTRUTOR'",
+            (GUILD_ID,),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+
+    configured = client.put(
+        "/v1/discord/role-mappings",
+        headers=admin_headers,
+        json={
+            "discord_role_id": 9201,
+            "mapping_type": "ACCESS",
+            "internal_code": "INSTRUCTOR_ACCESS",
+            "display_name": "Instrutores QA",
+            "priority": 45,
+            "access_profile_id": profile_id,
+            "is_primary_position_candidate": False,
+            "enabled": True,
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    assert configured.json()["mapping"]["discord_role_id"] == 9201
+    assert configured.json()["reconciliation"]["mode"] == "APPLY"
+
+    listing = client.get("/v1/discord/role-mappings", headers=admin_headers)
+    assert listing.status_code == 200
+    assert any(
+        row["discord_role_id"] == 9201 and row["mapping_type"] == "ACCESS"
+        for row in listing.json()["mappings"]
+    )
+
+    individual = client.post(
+        f"/v1/discord/identity/sync/{MEMBER_DISCORD_ID}", headers=admin_headers
+    )
+    preview = client.post("/v1/discord/reconciliation/preview", headers=admin_headers)
+    assert individual.status_code == 200
+    assert individual.json()["status"] == "PENDING"
+    assert preview.status_code == 200
+    preview_job_id = preview.json()["job_id"]
+
+    connection = sqlite3.connect(database_path)
+    try:
+        connection.execute(
+            """
+            UPDATE identity_reconciliation_jobs
+            SET status='COMPLETED', completed_at=? WHERE id=?
+            """,
+            (1_700_000_300_000, preview_job_id),
+        )
+        connection.commit()
+    finally:
+        connection.close()
+
+    applied = client.post(
+        "/v1/discord/reconciliation/apply",
+        headers=admin_headers,
+        json={"preview_job_id": preview_job_id},
+    )
+    details = client.get(
+        f"/v1/discord/reconciliations/{preview_job_id}", headers=admin_headers
+    )
+    status_response = client.get("/v1/discord/identity/status", headers=admin_headers)
+    assert applied.status_code == 200
+    assert applied.json()["mode"] == "APPLY"
+    assert details.status_code == 200
+    assert details.json()["job"]["id"] == preview_job_id
+    assert status_response.status_code == 200
+    assert status_response.json()["summary"]["pending_queue"] >= 1
+
+    # Simulate two requests that both passed the optimistic pre-check. The
+    # database constraint remains the final arbiter and the API translates the
+    # losing insert to a stable conflict instead of leaking an IntegrityError.
+    database = client.app.state.services.database
+    original_fetchone = database.fetchone
+
+    async def race_window_fetchone(sql: str, params: tuple = ()):
+        if "mode='APPLY' AND source_job_id" in sql:
+            return None
+        return await original_fetchone(sql, params)
+
+    monkeypatch.setattr(database, "fetchone", race_window_fetchone)
+    duplicate_apply = client.post(
+        "/v1/discord/reconciliation/apply",
+        headers=admin_headers,
+        json={"preview_job_id": preview_job_id},
+    )
+    assert duplicate_apply.status_code == 409
+
+    connection = sqlite3.connect(database_path)
+    try:
+        actions = {
+            row[0]
+            for row in connection.execute(
+                """
+                SELECT action FROM audit_logs
+                WHERE action LIKE 'DISCORD_%' ORDER BY id
+                """
+            ).fetchall()
+        }
+    finally:
+        connection.close()
+    assert {
+        "DISCORD_ROLE_MAPPING_CONFIGURED",
+        "DISCORD_IDENTITY_SYNC_REQUESTED",
+        "DISCORD_IDENTITY_RECONCILIATION_PREVIEW_REQUESTED",
+        "DISCORD_IDENTITY_RECONCILIATION_APPLY_REQUESTED",
+    } <= actions
+
+    lockdown = client.post(
+        "/v1/security/lockdown",
+        headers=admin_headers,
+        json={
+            "active": True,
+            "reason": "Contenção da reconciliação Discord no teste",
+            "confirmation": "BLOQUEAR",
+        },
+    )
+    blocked = client.post(
+        "/v1/discord/reconciliation/preview", headers=admin_headers
+    )
+    assert lockdown.status_code == 200
+    assert blocked.status_code == 423
+
+
+def test_rank_mapping_and_legacy_rank_editor_share_the_canonical_registry(api_client) -> None:
+    client, database_path, seeded = api_client
+    headers = _headers(ADMIN_DISCORD_ID)
+    rank_id = seeded["soldier_rank"]
+
+    configured = client.put(
+        "/v1/discord/role-mappings",
+        headers=headers,
+        json={
+            "discord_role_id": 9201,
+            "mapping_type": "RANK",
+            "internal_code": "RANK_SOLDIER_QA",
+            "display_name": "Soldado QA",
+            "priority": 200,
+            "rank_id": rank_id,
+            "enabled": True,
+        },
+    )
+    assert configured.status_code == 200, configured.text
+    mapping_id = configured.json()["mapping"]["id"]
+
+    connection = sqlite3.connect(database_path)
+    try:
+        mirror = connection.execute(
+            "SELECT discord_role_id FROM ranks WHERE guild_id=? AND id=?",
+            (GUILD_ID, rank_id),
+        ).fetchone()
+        canonical = connection.execute(
+            """
+            SELECT internal_code, display_name, priority, enabled
+            FROM discord_role_mappings
+            WHERE guild_id=? AND discord_role_id=9201 AND mapping_type='RANK'
+            """,
+            (GUILD_ID,),
+        ).fetchone()
+    finally:
+        connection.close()
+    assert mirror == (9201,)
+    assert canonical == ("RANK_SOLDIER_QA", "Soldado QA", 200, 1)
+
+    disabled = client.delete(
+        f"/v1/discord/role-mappings/{mapping_id}", headers=headers
+    )
+    assert disabled.status_code == 200, disabled.text
+
+    edited = client.patch(
+        f"/v1/settings/ranks/{rank_id}",
+        headers=headers,
+        json={
+            "name": "Soldado atualizado",
+            "prefix": "SD",
+            "level": 2,
+            "discord_role_id": 9201,
+            "rbac_profile": "MEMBRO",
+            "active": True,
+        },
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["rank"]["discord_role_id"] == 9201
+    assert edited.json()["reconciliation"]["mode"] == "APPLY"
+
+    connection = sqlite3.connect(database_path)
+    try:
+        rows = connection.execute(
+            """
+            SELECT drm.display_name, drm.priority, drm.enabled, r.discord_role_id
+            FROM discord_role_mappings drm
+            JOIN ranks r ON r.id=drm.rank_id
+            WHERE drm.guild_id=? AND drm.rank_id=? AND drm.mapping_type='RANK'
+            ORDER BY drm.enabled DESC, drm.id DESC
+            """,
+            (GUILD_ID, rank_id),
+        ).fetchall()
+        pending_reconciliations = connection.execute(
+            """
+            SELECT COUNT(1) FROM web_action_outbox
+            WHERE guild_id=? AND action_type='IDENTITY_RECONCILE_BULK'
+            """,
+            (GUILD_ID,),
+        ).fetchone()[0]
+    finally:
+        connection.close()
+    assert rows[0] == ("Soldado atualizado", 2, 1, 9201)
+    assert sum(row[2] for row in rows) == 1
+    assert pending_reconciliations == 3

@@ -383,8 +383,8 @@ async def test_submission_assignment_and_human_approval_are_atomic_and_idempoten
         "SELECT COUNT(*) AS total FROM recruit_followups WHERE origin_application_id=?",
         (application["id"],),
     )
-    syncs = await database.fetchone(
-        "SELECT COUNT(*) AS total FROM web_action_outbox WHERE target_discord_id=?",
+    syncs = await database.fetchall(
+        "SELECT payload_json FROM web_action_outbox WHERE target_discord_id=?",
         (CANDIDATE_ID,),
     )
     registration = await database.fetchone(
@@ -397,7 +397,11 @@ async def test_submission_assignment_and_human_approval_are_atomic_and_idempoten
     )
     assert member["origin_recruitment_application_id"] == application["id"]
     assert int(followups["total"]) == 1
-    assert int(syncs["total"]) == 1
+    assert len(syncs) == 1
+    sync_payload = json.loads(syncs[0]["payload_json"])
+    assert sync_payload["source"] == "REGISTRATION"
+    assert sync_payload["flow"] == "RECRUITMENT_APPROVAL"
+    assert sync_payload["origin_application_id"] == application["id"]
     assert registration["status"] == "REGISTERED"
     assert registration["access_tier"] == "RECRUIT"
     assert registration["sync_status"] == "PENDING"

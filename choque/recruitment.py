@@ -1871,7 +1871,14 @@ class RecruitmentService:
             """,
             (
                 application["guild_id"], application["discord_id"],
-                json.dumps({"origin_application_id": application["id"]}), actor_id,
+                json.dumps(
+                    {
+                        "source": "REGISTRATION",
+                        "flow": "RECRUITMENT_APPROVAL",
+                        "origin_application_id": application["id"],
+                    },
+                    ensure_ascii=False,
+                ), actor_id,
                 correlation, now, now,
             ),
         )

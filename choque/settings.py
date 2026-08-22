@@ -8,7 +8,8 @@ from typing import Any
 import aiosqlite
 
 from .database import Database
-from .models import RbacProfile
+from .identity_queue import enqueue_identity_reconciliation
+from .models import RBAC_PROFILE_METADATA, RbacProfile
 from .time_utils import utc_now_ms
 
 LOGGER = logging.getLogger(__name__)
@@ -27,7 +28,6 @@ MODULE_DEFINITIONS: tuple[tuple[str, str, str], ...] = (
     ("PATROLS", "Patrulhas", "🚔"),
 )
 MODULE_DEFAULTS = {key: True for key, _, _ in MODULE_DEFINITIONS}
-
 
 class SettingsService:
     DEFAULTS: dict[str, Any] = {
@@ -104,6 +104,8 @@ class SettingsService:
         "enforce_member_nickname": True,
         "missing_rank_role_policy": "KEEP_LAST",
         "rank_sync_debounce_seconds": 1.0,
+        "identity_reconciliation_interval_hours": 6,
+        "identity_stale_hours": 12,
         "patrol_formation_debounce_seconds": 1.0,
         "invalid_shift_flag_threshold": 3,
         "voice_disconnect_flag_threshold": 6,
@@ -251,23 +253,315 @@ class SettingsService:
         )
 
     async def bind_role(
-        self, guild_id: int, role_id: int, profile: RbacProfile, actor_id: int
-    ) -> None:
-        await self.database.execute(
+        self,
+        guild_id: int,
+        role_id: int,
+        profile: RbacProfile,
+        actor_id: int,
+        source: str = "ACCESS_ROLE_MAPPING_CHANGED",
+        connection: aiosqlite.Connection | None = None,
+    ) -> dict[str, object]:
+        if connection is None:
+            async with self.database.transaction() as transaction:
+                return await self.bind_role(
+                    guild_id,
+                    role_id,
+                    profile,
+                    actor_id,
+                    source,
+                    connection=transaction,
+                )
+        now = utc_now_ms()
+        profile_name, priority = RBAC_PROFILE_METADATA[profile]
+        legacy_profiles = {
+            RbacProfile.MEMBER,
+            RbacProfile.GRADUATE,
+            RbacProfile.INSTRUCTOR,
+            RbacProfile.COMMAND,
+            RbacProfile.ADMIN,
+        }
+        if profile in legacy_profiles:
+            await connection.execute(
+                """
+                INSERT INTO rbac_bindings(
+                    guild_id, role_id, profile, created_at, created_by
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, role_id) DO UPDATE SET
+                    profile=excluded.profile,
+                    created_by=excluded.created_by
+                """,
+                (guild_id, role_id, profile.value, now, actor_id),
+            )
+        else:
+            # The legacy table has a deliberately narrow CHECK constraint.
+            # New profiles live only in the canonical role mapping registry.
+            await connection.execute(
+                "DELETE FROM rbac_bindings WHERE guild_id=? AND role_id=?",
+                (guild_id, role_id),
+            )
+        await connection.execute(
             """
-            INSERT INTO rbac_bindings(guild_id, role_id, profile, created_at, created_by)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(guild_id, role_id) DO UPDATE SET profile = excluded.profile
+            INSERT INTO access_profiles(
+                guild_id, code, name, priority, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, 1, ?, ?)
+            ON CONFLICT(guild_id, code) DO UPDATE SET
+                name=excluded.name,
+                priority=excluded.priority,
+                enabled=1,
+                updated_at=excluded.updated_at
             """,
-            (guild_id, role_id, profile.value, utc_now_ms(), actor_id),
+            (guild_id, profile.value, profile_name, priority, now, now),
+        )
+        row = await connection.execute(
+            "SELECT id FROM access_profiles WHERE guild_id=? AND code=?",
+            (guild_id, profile.value),
+        )
+        access_profile = await row.fetchone()
+        assert access_profile is not None
+        await connection.execute(
+            """
+            INSERT INTO discord_role_mappings(
+                guild_id, discord_role_id, mapping_type, internal_code,
+                display_name, priority, access_profile_id, enabled,
+                created_at, updated_at, created_by
+            ) VALUES (?, ?, 'ACCESS', ?, ?, ?, ?, 1, ?, ?, ?)
+            ON CONFLICT(guild_id, discord_role_id, mapping_type) DO UPDATE SET
+                internal_code=excluded.internal_code,
+                display_name=excluded.display_name,
+                priority=excluded.priority,
+                access_profile_id=excluded.access_profile_id,
+                enabled=1,
+                updated_at=excluded.updated_at,
+                created_by=excluded.created_by
+            """,
+            (
+                guild_id,
+                role_id,
+                f"ACCESS_ROLE_{role_id}",
+                profile_name,
+                priority,
+                int(access_profile["id"]),
+                now,
+                now,
+                actor_id,
+            ),
+        )
+        return await enqueue_identity_reconciliation(
+            connection,
+            guild_id=guild_id,
+            requested_by=actor_id,
+            mode="APPLY",
+            source=source,
         )
 
-    async def unbind_role(self, guild_id: int, role_id: int) -> None:
-        await self.database.execute(
+    async def unbind_role(
+        self,
+        guild_id: int,
+        role_id: int,
+        actor_id: int | None = None,
+        source: str = "ACCESS_ROLE_MAPPING_REMOVED",
+        connection: aiosqlite.Connection | None = None,
+    ) -> dict[str, object]:
+        if connection is None:
+            async with self.database.transaction() as transaction:
+                return await self.unbind_role(
+                    guild_id,
+                    role_id,
+                    actor_id,
+                    source,
+                    connection=transaction,
+                )
+        await connection.execute(
             "DELETE FROM rbac_bindings WHERE guild_id = ? AND role_id = ?",
             (guild_id, role_id),
         )
+        await connection.execute(
+            """
+            DELETE FROM discord_role_mappings
+            WHERE guild_id=? AND discord_role_id=? AND mapping_type='ACCESS'
+            """,
+            (guild_id, role_id),
+        )
+        return await enqueue_identity_reconciliation(
+            connection,
+            guild_id=guild_id,
+            requested_by=int(actor_id or 0),
+            mode="APPLY",
+            source=source,
+        )
 
+    async def set_rank_role_mapping(
+        self,
+        guild_id: int,
+        rank_id: int,
+        role_id: int | None,
+        actor_id: int | None,
+        *,
+        enabled: bool | None = None,
+        connection: aiosqlite.Connection | None = None,
+    ) -> None:
+        """Mantém o vínculo de patente canônico e seu espelho legado consistentes.
+
+        ``discord_role_mappings`` é a fonte canônica. ``ranks.discord_role_id``
+        permanece preenchido apenas por compatibilidade com telas e rotinas
+        antigas. Toda troca desativa os vínculos anteriores dentro da mesma
+        transação, inclusive quando o cargo estava associado a outra patente.
+        """
+        if connection is None:
+            async with self.database.transaction() as transaction:
+                await self.set_rank_role_mapping(
+                    guild_id,
+                    rank_id,
+                    role_id,
+                    actor_id,
+                    enabled=enabled,
+                    connection=transaction,
+                )
+            return
+
+        cursor = await connection.execute(
+            """
+            SELECT id, name, level, active, discord_role_id
+            FROM ranks
+            WHERE guild_id=? AND id=?
+            """,
+            (guild_id, rank_id),
+        )
+        rank = await cursor.fetchone()
+        if rank is None:
+            raise ValueError("Patente não encontrada para vincular o cargo.")
+
+        now = utc_now_ms()
+        mapping_enabled = bool(rank["active"]) if enabled is None else bool(enabled)
+
+        # Uma patente possui no máximo um cargo hierárquico canônico. O registro
+        # antigo fica desabilitado para que a ausência de vínculo nunca reative
+        # o fallback de ranks.discord_role_id.
+        await connection.execute(
+            """
+            UPDATE discord_role_mappings
+            SET enabled=0, updated_at=?
+            WHERE guild_id=? AND mapping_type='RANK' AND rank_id=?
+            """,
+            (now, guild_id, rank_id),
+        )
+
+        if role_id is None:
+            await connection.execute(
+                "UPDATE ranks SET discord_role_id=NULL WHERE guild_id=? AND id=?",
+                (guild_id, rank_id),
+            )
+            return
+
+        normalized_role_id = int(role_id)
+        if normalized_role_id <= 0:
+            raise ValueError("O ID do cargo da patente deve ser positivo.")
+
+        # Se o cargo mudou de patente, limpa também o espelho antigo. A linha
+        # canônica do próprio cargo será reaproveitada pelo UPSERT abaixo.
+        conflict_cursor = await connection.execute(
+            """
+            SELECT id
+            FROM ranks
+            WHERE guild_id=? AND discord_role_id=? AND id<>?
+            """,
+            (guild_id, normalized_role_id, rank_id),
+        )
+        conflicting_rank_ids = [int(row["id"]) for row in await conflict_cursor.fetchall()]
+        if conflicting_rank_ids:
+            placeholders = ",".join("?" for _ in conflicting_rank_ids)
+            await connection.execute(
+                f"""
+                UPDATE discord_role_mappings
+                SET enabled=0, updated_at=?
+                WHERE guild_id=? AND mapping_type='RANK'
+                  AND rank_id IN ({placeholders})
+                """,
+                (now, guild_id, *conflicting_rank_ids),
+            )
+            await connection.execute(
+                """
+                UPDATE ranks
+                SET discord_role_id=NULL
+                WHERE guild_id=? AND discord_role_id=? AND id<>?
+                """,
+                (guild_id, normalized_role_id, rank_id),
+            )
+
+        # Também cobre inconsistências em que o registry aponta para uma
+        # patente diferente, mas o espelho legado já não contém o cargo.
+        canonical_conflict_cursor = await connection.execute(
+            """
+            SELECT rank_id
+            FROM discord_role_mappings
+            WHERE guild_id=? AND discord_role_id=? AND mapping_type='RANK'
+              AND rank_id<>?
+            """,
+            (guild_id, normalized_role_id, rank_id),
+        )
+        canonical_conflicts = [
+            int(row["rank_id"])
+            for row in await canonical_conflict_cursor.fetchall()
+            if row["rank_id"] is not None
+        ]
+        if canonical_conflicts:
+            placeholders = ",".join("?" for _ in canonical_conflicts)
+            await connection.execute(
+                f"""
+                UPDATE discord_role_mappings
+                SET enabled=0, updated_at=?
+                WHERE guild_id=? AND mapping_type='RANK'
+                  AND rank_id IN ({placeholders})
+                """,
+                (now, guild_id, *canonical_conflicts),
+            )
+            await connection.execute(
+                f"""
+                UPDATE ranks
+                SET discord_role_id=NULL
+                WHERE guild_id=? AND id IN ({placeholders})
+                  AND discord_role_id=?
+                """,
+                (guild_id, *canonical_conflicts, normalized_role_id),
+            )
+
+        await connection.execute(
+            "UPDATE ranks SET discord_role_id=? WHERE guild_id=? AND id=?",
+            (normalized_role_id, guild_id, rank_id),
+        )
+        await connection.execute(
+            """
+            INSERT INTO discord_role_mappings(
+                guild_id, discord_role_id, mapping_type, internal_code,
+                display_name, priority, rank_id, position_id,
+                access_profile_id, is_primary_position_candidate, enabled,
+                created_at, updated_at, created_by
+            ) VALUES (?, ?, 'RANK', ?, ?, ?, ?, NULL, NULL, 0, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, discord_role_id, mapping_type) DO UPDATE SET
+                internal_code=excluded.internal_code,
+                display_name=excluded.display_name,
+                priority=excluded.priority,
+                rank_id=excluded.rank_id,
+                position_id=NULL,
+                access_profile_id=NULL,
+                is_primary_position_candidate=0,
+                enabled=excluded.enabled,
+                updated_at=excluded.updated_at,
+                created_by=excluded.created_by
+            """,
+            (
+                guild_id,
+                normalized_role_id,
+                f"RANK_{rank_id}",
+                str(rank["name"]),
+                int(rank["level"]),
+                rank_id,
+                int(mapping_enabled),
+                now,
+                now,
+                actor_id,
+            ),
+        )
     async def role_profiles(self, guild_id: int, role_ids: set[int]) -> set[str]:
         if not role_ids:
             return set()
@@ -341,19 +635,43 @@ class SettingsService:
                 await connection.execute(
                     """
                     INSERT OR IGNORE INTO ranks(
-                        guild_id, name, prefix, level, discord_role_id, rbac_profile, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        guild_id, name, prefix, level, rbac_profile, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
                     """,
                     (
                         guild_id,
                         str(rank.get("display_name", f"Patente {level}")).strip(": "),
                         str(rank.get("prefix", "")),
                         level,
-                        int(role_id),
                         RbacProfile.MEMBER.value,
                         utc_now_ms(),
                     ),
                 )
+                cursor = await connection.execute(
+                    """
+                    SELECT id, discord_role_id, active
+                    FROM ranks
+                    WHERE guild_id=? AND (level=? OR discord_role_id=?)
+                    ORDER BY CASE WHEN level=? THEN 0 ELSE 1 END, id
+                    LIMIT 1
+                    """,
+                    (guild_id, level, int(role_id), level),
+                )
+                imported_rank = await cursor.fetchone()
+                if imported_rank is not None:
+                    canonical_role_id = (
+                        int(imported_rank["discord_role_id"])
+                        if imported_rank["discord_role_id"] is not None
+                        else int(role_id)
+                    )
+                    await self.set_rank_role_mapping(
+                        guild_id,
+                        int(imported_rank["id"]),
+                        canonical_role_id,
+                        None,
+                        enabled=bool(imported_rank["active"]),
+                        connection=connection,
+                    )
 
             staff_role = payload.get("STAFF_ROLE_ID")
             if staff_role and str(staff_role).isdigit():

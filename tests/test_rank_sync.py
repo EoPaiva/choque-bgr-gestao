@@ -8,6 +8,7 @@ import discord
 import pytest
 
 from choque.rank_sync import format_member_nickname
+from cogs.member_sync import sync_member_status_roles
 from cogs.rank_sync_system import RankSyncSystem
 
 from .conftest import DISCORD_ID, GUILD_ID
@@ -72,6 +73,9 @@ class FakeMember:
             raise discord.Forbidden(response, "Sem permissão para apelido")
         self.nick = nick
 
+    def get_role(self, role_id: int):
+        return next((role for role in self.roles if role.id == role_id), None)
+
 
 class FakeBot:
     def __init__(self, services) -> None:
@@ -122,6 +126,52 @@ async def rank_level(service_bundle) -> int | None:
         (GUILD_ID, DISCORD_ID),
     )
     return int(row["level"]) if row["level"] is not None else None
+
+
+@pytest.mark.asyncio
+async def test_dismissal_restores_nickname_captured_before_first_managed_sync(service_bundle):
+    ranks, _ = await seed_ranks(service_bundle)
+    guild = FakeGuild(list(ranks.values()))
+    member = FakeMember(
+        guild,
+        DISCORD_ID,
+        [ranks[1]],
+        nick="Apelido anterior",
+    )
+
+    synced = await service_bundle["rank_sync"].sync_to_member(
+        member,
+        source="REGISTRATION_APPROVED",
+        actor_id=999,
+    )
+    assert synced.warning is None
+    assert member.nick == "[REC] Choque_User [77]"
+    stored = await service_bundle["database"].fetchone(
+        """
+        SELECT original_discord_nickname, original_nickname_captured
+        FROM members WHERE guild_id=? AND discord_id=?
+        """,
+        (GUILD_ID, DISCORD_ID),
+    )
+    assert bool(stored["original_nickname_captured"])
+    assert stored["original_discord_nickname"] == "Apelido anterior"
+
+    await service_bundle["database"].execute(
+        "UPDATE members SET status='DISMISSED' WHERE guild_id=? AND discord_id=?",
+        (GUILD_ID, DISCORD_ID),
+    )
+    bot = SimpleNamespace(services=SimpleNamespace(**service_bundle))
+    warning = await sync_member_status_roles(bot, guild, member, "DISMISSED")
+    assert warning is None
+    assert member.nick == "Apelido anterior"
+    audit = await service_bundle["database"].fetchone(
+        """
+        SELECT id FROM audit_logs
+        WHERE guild_id=? AND target_id=? AND action='MEMBER_NICKNAME_RESTORED'
+        """,
+        (GUILD_ID, DISCORD_ID),
+    )
+    assert audit is not None
 
 
 def test_official_nickname_formatter_uses_brackets_and_preserves_id() -> None:

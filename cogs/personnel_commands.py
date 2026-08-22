@@ -432,6 +432,15 @@ class GateApprovalModal(ErrorModal, title="Decisão da Portaria Digital"):
             if target and gate_cog and hasattr(gate_cog, "sync_member_access"):
                 await gate_cog.sync_member_access(target, updated, actor_id=actor.id)
             message = "⛔ Cadastro negado e acesso restritivo reconciliado."
+        gate_cog = bot.get_cog("RegistrationGateSystem")
+        if gate_cog and hasattr(gate_cog, "finalize_registration_review"):
+            try:
+                await gate_cog.finalize_registration_review(
+                    actor.guild, updated, actor_id=actor.id
+                )
+            except Exception:
+                LOGGER.exception("Falha ao arquivar cadastro da Portaria %s", updated["id"])
+                message += " O arquivamento será repetido automaticamente."
         await interaction.followup.send(message, ephemeral=True)
 
 
@@ -447,12 +456,19 @@ class GateCorrectIdModal(ErrorModal, title="Corrigir ID BGR"):
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         actor = await require_registration_permission(interaction, "registration.review")
-        await get_bot(interaction).services.registration_gate.correct_bgr_id(
+        bot = get_bot(interaction)
+        updated = await bot.services.registration_gate.correct_bgr_id(
             self.registration_id,
             bgr_id=str(self.bgr_id),
             reviewer_id=actor.id,
             reason=str(self.reason),
         )
+        gate_cog = bot.get_cog("RegistrationGateSystem")
+        if gate_cog and hasattr(gate_cog, "publish_registration_for_review"):
+            try:
+                await gate_cog.publish_registration_for_review(actor.guild, updated)
+            except Exception:
+                LOGGER.exception("Falha ao atualizar cadastro da Portaria %s", updated["id"])
         await interaction.response.send_message(
             "✏️ ID corrigido. O cadastro retornou à fila pendente.", ephemeral=True
         )
@@ -507,6 +523,13 @@ class GateLinkReasonModal(ErrorModal, title="Vincular identidade existente"):
             and hasattr(gate_cog, "sync_member_access")
             and await gate_cog.sync_member_access(target, record, actor_id=actor.id)
         )
+        if gate_cog and hasattr(gate_cog, "finalize_registration_review"):
+            try:
+                await gate_cog.finalize_registration_review(
+                    actor.guild, record, actor_id=actor.id
+                )
+            except Exception:
+                LOGGER.exception("Falha ao arquivar cadastro da Portaria %s", record["id"])
         await interaction.response.send_message(
             "🔗 Identidade vinculada. "
             + ("Acesso sincronizado." if synced else "Sincronização pendente/alertada."),
@@ -1058,25 +1081,13 @@ class PunishmentModal(ErrorModal, title="Aplicar punição"):
             await bot.services.shifts.finalize_role_loss(
                 actor.guild.id, target.id, reason=f"PUNISHMENT_{self.kind.value}"
             )
-        warning = None
-        if self.kind is PunishmentType.DISMISSAL:
-            rank_rows = await bot.services.database.fetchall(
-                "SELECT discord_role_id FROM ranks WHERE guild_id=?", (actor.guild.id,)
+        warning = (
+            await sync_member_status_roles(
+                bot, actor.guild, target, str(result["status"])
             )
-            remove_ids = {
-                int(row["discord_role_id"]) for row in rank_rows if row["discord_role_id"]
-            }
-            for key in ("member_role_id", "service_role_id"):
-                value = await bot.services.settings.get(actor.guild.id, key)
-                if value:
-                    remove_ids.add(int(value))
-            try:
-                await target.remove_roles(
-                    *(role for role in target.roles if role.id in remove_ids),
-                    reason="Desligamento administrativo",
-                )
-            except discord.Forbidden:
-                warning = "O Discord bloqueou a remoção de um ou mais cargos."
+            if self.kind in {PunishmentType.SUSPENSION, PunishmentType.DISMISSAL}
+            else None
+        )
         suffix = f"\n⚠️ {warning}" if warning else ""
         await interaction.followup.send(
             f"✅ Punição **{result['type']}** aplicada a {target.mention}.{suffix}", ephemeral=True
