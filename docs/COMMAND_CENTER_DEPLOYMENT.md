@@ -1,7 +1,7 @@
 # Implantação do Centro de Comando
 
-O código está preparado para duas superfícies de deploy, mas nenhuma produção foi provisionada por
-este repositório:
+O status público está na Vercel e o alvo Railway foi provisionado, porém o runtime operacional
+permanece sem deployment ativo enquanto o gate de segurança estiver retido:
 
 ```text
 Navegador -> Next.js/Vercel -> runtime combinado/Railway -> SQLite em volume único
@@ -10,9 +10,17 @@ Navegador -> Next.js/Vercel -> runtime combinado/Railway -> SQLite em volume ún
 
 ## Serviço Railway único
 
-Enquanto SQLite for a fonte de verdade, crie **um único serviço** apontando para o commit e use
-`deploy/railway.combined.toml`. `scripts/run_combined.py` executa o check/migrations antes de iniciar
-FastAPI e bot, supervisiona os dois processos e encerra ambos se um deles falhar.
+Enquanto SQLite for a fonte de verdade, use **um único serviço** apontando para o commit. O manifesto
+canônico para deploy pelo repositório é `railway.toml`; `deploy/railway.combined.toml` preserva a
+mesma configuração como referência explícita da topologia. `scripts/run_combined.py` executa o
+check/migrations antes de iniciar FastAPI e bot, supervisiona os dois processos e encerra ambos se
+um deles falhar.
+
+O projeto `pure-connection`, ambiente `production`, reutiliza exclusivamente o serviço
+`beautiful-laughter` para o CHOQUE-BGR. Configurações e deployments removidos do sistema antigo não
+são reutilizados. O volume `beautiful-laughter-volume` possui 500 MB, está montado em `/data` e usa
+`DATABASE_PATH=/data/choque_bgr.db`. A Railway está configurada sem `DISCORD_TOKEN`, portanto não há
+deployment operacional nem segunda sessão Discord antes da rotação da credencial.
 
 Monte um volume persistente somente nesse serviço, use `DATABASE_PATH=/data/choque_bgr.db`, mantenha
 uma réplica e a mesma região durante todo o ciclo SQLite. Railway associa o volume ao serviço e não
@@ -79,7 +87,7 @@ Antes de publicar: `python -m ruff check .`, `python -m pytest -q`, compileall,
 COMANDO e o processamento real da outbox em canais isolados de QA. Execute também secret scan,
 dependency audits, SBOM, restore drill e a matriz em `docs/SECURITY_CONTROL_MATRIX.md`.
 
-O deploy público permanece bloqueado enquanto o veredito de `SECURITY.md` for FAIL. Depois da
+O deploy operacional permanece bloqueado enquanto o veredito de `SECURITY.md` for FAIL. Depois da
 publicação, confira HSTS/CSP/cookies, logs, uma revogação de sessão e o audit Discord. O Vercel CLI
 59.4.0 foi instalado nesta fase; use `vercel env pull`, `vercel deploy` e `vercel logs` sem copiar
 segredos e sem cadastrar token Discord ou credenciais de banco na Vercel.

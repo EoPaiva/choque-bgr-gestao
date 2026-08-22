@@ -179,7 +179,10 @@ Regras obrigatórias:
    publicada em `https://web-plum-tau-82.vercel.app/status` e validada com HTTP 200, conteúdo
    esperado, zero erros de console/overlay e layout desktop/mobile. O Centro de
    Comando operacional permanece deliberadamente fechado até rotação do token, remoção de
-   Administrator/permissões excessivas do cargo do bot e reautenticação do Railway. SQLite foi
+   Administrator/permissões excessivas do cargo do bot. A Railway foi reautenticada; o serviço
+   `beautiful-laughter` do projeto `pure-connection/production` foi reservado exclusivamente para
+   o CHOQUE, recebeu volume de 500 MB em `/data`, parâmetros não secretos e três segredos gerados
+   sem exposição. O token Discord permanece ausente e nenhum deployment foi iniciado. SQLite foi
    corrigido para um único runtime Railway com um volume, sem réplicas; não publicar dois serviços
    tentando compartilhar o mesmo arquivo.
 
@@ -194,5 +197,6 @@ Regras obrigatórias:
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
 usuário autorizar um separador visual diferente. No **item 22**, o GitHub privado e o status Vercel
-estão concluídos. O rollout operacional continua retido pelo gate de segurança e pela reautenticação
-Railway; não existe outra etapa segura e autorizada antes dessas ações humanas.
+estão concluídos. O alvo Railway está preparado, mas o rollout operacional continua retido pela
+rotação do token e redução das permissões do bot; não existe outra etapa segura e autorizada antes
+dessas ações humanas.

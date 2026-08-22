@@ -1,3 +1,6 @@
+import tomllib
+from pathlib import Path
+
 import pytest
 
 from scripts import run_combined
@@ -13,6 +16,16 @@ REQUIRED_ENVIRONMENT = {
     "WEB_ALLOWED_HOSTS": "choque.example",
     "RECRUITMENT_TOKEN_SECRET": "c" * 32,
 }
+
+
+def test_root_railway_manifest_uses_combined_runtime() -> None:
+    manifest_path = Path(__file__).parents[1] / "railway.toml"
+    manifest = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+
+    assert manifest["build"]["builder"] == "NIXPACKS"
+    assert manifest["deploy"]["startCommand"] == "python scripts/run_combined.py"
+    assert manifest["deploy"]["healthcheckPath"] == "/health"
+    assert manifest["deploy"]["restartPolicyType"] == "ON_FAILURE"
 
 
 def test_combined_runtime_fails_closed_without_required_environment(

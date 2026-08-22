@@ -648,6 +648,12 @@ Fora do escopo atual: eventos, API e integração MTA.
   correto, indicadores `20 / 22`, `235+` e `RETIDO`, zero erros de console/overlay e capturas
   responsivas em desktop/mobile. O conector reconhece a equipe, mas retornou 403 ao listar o projeto;
   por isso a evidência de disponibilidade foi obtida diretamente da URL pública e pelo navegador.
-- O rollout completo de OAuth/API/worker permanece bloqueado por rotação do token, redução das
-  permissões do cargo do bot e reautenticação Railway; publicar antes disso contrariaria o gate
-  `FAIL` documentado em `SECURITY.md`.
+- A Railway foi reautenticada. No projeto `pure-connection/production`, o serviço offline
+  `beautiful-laughter` foi autorizado para uso exclusivo do CHOQUE. Variáveis do sistema anterior
+  foram removidas sem revelar valores; um serviço temporário vazio foi excluído; um volume de
+  500 MB foi montado em `/data`; 15 configurações e três segredos distintos foram cadastrados. O
+  manifesto raiz `railway.toml` torna o runtime combinado reproduzível. `DISCORD_TOKEN` não foi
+  cadastrado e nenhum deployment foi iniciado.
+- O rollout completo de OAuth/API/worker permanece bloqueado por rotação do token e redução das
+  permissões do cargo do bot; publicar antes disso contrariaria o gate `FAIL` documentado em
+  `SECURITY.md`.

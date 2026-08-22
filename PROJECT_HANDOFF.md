@@ -1602,9 +1602,17 @@ Programa Web. Tudo continua na ordem de
 - O OAuth do CLI Vercel foi concluído e o projeto privado `web` recebeu seu primeiro deploy de
   produção. O conector Vercel reconhece a equipe, porém não possui autorização para listar o novo
   projeto (403); a publicação foi verificada independentemente pela URL pública e navegador.
-  Railway ainda exige reautenticação. O Centro de Comando operacional não será publicado antes da
-  rotação do token e da remoção humana de Administrator/permissões excessivas do cargo do bot.
+  A Railway foi reautenticada e o projeto `pure-connection/production` passou a reservar o serviço
+  `beautiful-laughter` exclusivamente para o CHOQUE-BGR. Os 19 parâmetros legados definidos pelo
+  usuário foram removidos após autorização; o serviço temporário vazio criado durante a inspeção
+  também foi apagado. Um volume de 500 MB foi montado em `/data`, 15 parâmetros do CHOQUE foram
+  definidos e três segredos fortes e distintos foram gerados sem exposição. `DISCORD_TOKEN`
+  permanece ausente e nenhum deployment foi iniciado. O Centro de Comando operacional não será
+  publicado antes da rotação do token e da remoção humana de Administrator/permissões excessivas do
+  cargo do bot.
   Supabase permanece fora do rollout SQLite e nenhum projeto alheio foi tocado.
-- Continuidade exata: após o gate humano, autenticar Railway, montar `/data`, configurar secrets
-  server-side, parar o bot local e promover o runtime combinado sem duas sessões Discord. O status
-  público e o repositório privado já estão disponíveis; não há outra ação externa segura antes disso.
+- Continuidade exata: após o gate humano, cadastrar o novo `DISCORD_TOKEN`, parar o bot local e
+  promover o runtime combinado no serviço já preparado, sem duas sessões Discord. Depois, validar
+  `/health`, gateway, recovery, outbox e configurar o BFF Vercel com o mesmo segredo interno. O
+  status público e o repositório privado já estão disponíveis; não há outra ação externa segura
+  antes disso.
