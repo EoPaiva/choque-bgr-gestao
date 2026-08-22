@@ -115,6 +115,20 @@ def _allowed_origins() -> list[str]:
     ]
 
 
+def _apply_security_headers(response: JSONResponse, request_id: str) -> JSONResponse:
+    response.headers["X-Correlation-ID"] = request_id
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+    response.headers["Content-Security-Policy"] = (
+        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+    )
+    response.headers["Cache-Control"] = "no-store"
+    if os.getenv("APP_ENV") == "production":
+        response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+    return response
+
+
 @app.middleware("http")
 async def security_envelope(request: Request, call_next):
     request_id = (request.headers.get("x-correlation-id") or str(uuid.uuid4()))[:100]
@@ -142,16 +156,7 @@ async def security_envelope(request: Request, call_next):
                 headers={"X-Correlation-ID": request_id},
             )
     response = await call_next(request)
-    response.headers["X-Correlation-ID"] = request_id
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "no-referrer"
-    response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
-    response.headers["Content-Security-Policy"] = (
-        "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-    )
-    response.headers["Cache-Control"] = "no-store"
-    if os.getenv("APP_ENV") == "production":
-        response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains"
+    _apply_security_headers(response, request_id)
     if response.status_code == 403 and getattr(request.state, "actor", None):
         actor = request.state.actor
         try:
@@ -232,6 +237,14 @@ allowed_hosts = [
     if item.strip()
 ]
 app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed_hosts)
+
+
+@app.middleware("http")
+async def platform_healthcheck(request: Request, call_next):
+    if request.method == "GET" and request.scope.get("path") == "/health":
+        request_id = (request.headers.get("x-correlation-id") or str(uuid.uuid4()))[:100]
+        return _apply_security_headers(JSONResponse({"status": "ok"}), request_id)
+    return await call_next(request)
 
 Actor = Annotated[WebActor, Depends(authenticate_request)]
 Candidate = Annotated[CandidateIdentity, Depends(authenticate_candidate_request)]

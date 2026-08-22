@@ -657,3 +657,27 @@ Fora do escopo atual: eventos, API e integração MTA.
 - O rollout completo de OAuth/API/worker permanece bloqueado por rotação do token e redução das
   permissões do cargo do bot; publicar antes disso contrariaria o gate `FAIL` documentado em
   `SECURITY.md`.
+
+## Cutover operacional Railway + Vercel sob exceção (2026-08-22)
+
+- O proprietário autorizou explicitamente ignorar o gate apenas para este corte. A decisão foi
+  registrada sem valores secretos e não altera o veredito `FAIL` nem os requisitos de rotação e
+  menor privilégio.
+- O bot local foi desligado e o banco foi congelado sem shifts/patrulhas ativos. O backup
+  `choque_bgr-20260822T163857Z.db` passou integrity/FK/migration 22 e teve SHA-256
+  `59e9e8ffc8df52db31e245f6979c404fa64a526ecce7b537d82631845e3f62c3` antes do upload e depois do
+  download do volume Railway.
+- Um bootstrap neutro foi usado para ativar o volume. Limites de horário do plano gratuito exigiram
+  mover a única réplica e o mesmo volume para `asia-southeast1-eqsg3a`. O runtime final ficou
+  `SUCCESS` no deployment `5bae72f3-6540-4da4-a78a-470e9dcbdd6f`, com `/health` 200, Gateway
+  conectado, banco íntegro e nenhuma segunda instância local.
+- O healthcheck interno expôs um conflito com `TrustedHostMiddleware`. Foi criado um bypass somente
+  para `GET /health`, mantendo hosts inválidos bloqueados nas rotas protegidas e preservando CSP,
+  HSTS, `no-store`, correlation ID e demais headers. A regressão elevou a suíte para 225 testes.
+- O frontend Vercel foi publicado no deployment `dpl_HdH2HSDYQrQUz3avDeppnDg35ZRr` e alias
+  `https://web-plum-tau-82.vercel.app`. Status/login/provider/callback/redirecionamento passaram e a
+  consulta de runtime encontrou zero 5xx. Login humano, revogação de sessão e contas MEMBRO/COMANDO
+  continuam validações externas.
+- Gates finais: Ruff, compileall, check v22, secret scan, **225 pytest**, ESLint, typecheck,
+  **17 Vitest** e build Next.js. O audit Discord de startup ainda reporta seis achados; credenciais
+  divulgadas e permissões excessivas continuam risco aceito, não correção concluída.

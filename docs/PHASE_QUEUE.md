@@ -172,19 +172,24 @@ Regras obrigatórias:
    categorias exclusivas foram criadas com snapshot reversível; a única sala histórica foi preservada
    e validada com 8/8 controles. Uma matriz temporária, removida ao final, comprovou as permissões
    efetivas de solicitante, visitante, membro-base, cargo responsável, Comando e bot.
-22. ⚠️ **GitHub e status Vercel publicados; rollout operacional bloqueado externamente em 2026-08-22.** O repositório
+22. ⚠️ **Publicação operacional concluída por exceção expressa em 2026-08-22; gate de segurança segue FAIL.** O repositório
    privado `EoPaiva/choque-bgr-gestao` recebeu um commit-raiz limpo, sem histórico legado, bancos,
    `.env`, logs ou secrets. Alertas de vulnerabilidade e correções automáticas foram ativados; o
    plano atual não oferece secret scanning privado. A página pública `/status` foi implementada,
    publicada em `https://web-plum-tau-82.vercel.app/status` e validada com HTTP 200, conteúdo
-   esperado, zero erros de console/overlay e layout desktop/mobile. O Centro de
-   Comando operacional permanece deliberadamente fechado até rotação do token, remoção de
-   Administrator/permissões excessivas do cargo do bot. A Railway foi reautenticada; o serviço
-   `beautiful-laughter` do projeto `pure-connection/production` foi reservado exclusivamente para
-   o CHOQUE, recebeu volume de 500 MB em `/data`, parâmetros não secretos e três segredos gerados
-   sem exposição. O token Discord permanece ausente e nenhum deployment foi iniciado. SQLite foi
-   corrigido para um único runtime Railway com um volume, sem réplicas; não publicar dois serviços
-   tentando compartilhar o mesmo arquivo.
+   esperado, zero erros de console/overlay e layout desktop/mobile. Depois de autorização pontual
+   do proprietário para ignorar o gate, o banco v22 foi copiado para o volume Railway com SHA-256
+   idêntico, integrity ok e FK=0. O serviço `beautiful-laughter` executa o runtime combinado em uma
+   única réplica, deployment `5bae72f3-6540-4da4-a78a-470e9dcbdd6f`, com `/health` 200, Gateway
+   conectado e bot local desligado. A região temporária é `asia-southeast1-eqsg3a`, porque as
+   regiões mais próximas recusaram deploy gratuito no horário de pico. O frontend Vercel foi
+   republicado no deployment `dpl_HdH2HSDYQrQUz3avDeppnDg35ZRr`; status, login, provider Discord,
+   callback e redirecionamento protegido passaram e não houve 5xx.
+
+   A exceção não aprova o gate: credenciais divulgadas continuam comprometidas, o cargo do bot ainda
+   precisa de prova de menor privilégio, o audit Discord reportou seis achados e login/logout humano
+   com contas MEMBRO/COMANDO continua pendente. O item permanece marcado com alerta por essas ações
+   externas, embora a publicação operacional esteja ativa.
 
    O único alerta Dependabot encontrado (`pytest < 9.0.3`) foi corrigido com `pytest==9.0.3` e
    `pytest-asyncio==1.4.0`; o GitHub marcou o alerta como `fixed`. O Security gate da `main` ficou
@@ -196,7 +201,43 @@ Regras obrigatórias:
 
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
-usuário autorizar um separador visual diferente. No **item 22**, o GitHub privado e o status Vercel
-estão concluídos. O alvo Railway está preparado, mas o rollout operacional continua retido pela
-rotação do token e redução das permissões do bot; não existe outra etapa segura e autorizada antes
-dessas ações humanas.
+usuário autorizar um separador visual diferente. No **item 22**, GitHub, Vercel e Railway estão
+operacionais por exceção expressa, sem que o veredito `FAIL` tenha sido alterado. Rotação de
+credenciais, menor privilégio e validações humanas continuam dívida obrigatória.
+
+## Empacotamento e publicação na Discloud
+
+23. ⏳ **Preparar o pacote final para Discloud Platinum — pendente e obrigatoriamente último.**
+    Depois que todos os itens funcionais, correções de produção e gates anteriores estiverem
+    concluídos, gerar o ZIP final exatamente no formato aceito pela Discloud e validar o pacote
+    antes do upload. Esta etapa não pode ser antecipada enquanto o conteúdo do deploy ainda estiver
+    mudando.
+
+Regras obrigatórias para o pacote Discloud:
+
+- usar `TYPE=site`, porque o mesmo runtime publicará o bot Discord e a API do Centro de Comando;
+- configurar o runtime para ouvir em `0.0.0.0:8080`, com subdomínio reservado, `MAIN`/`START`, versão
+  Python suportada, `AUTORESTART=true` e RAM Platinum dimensionada por medição real, nunca abaixo de
+  512 MB;
+- incluir somente fontes e artefatos necessários ao runtime: core, cogs ativos, API, migrations,
+  launcher de produção, `requirements.txt`, assets obrigatórios e `discloud.config` validado;
+- excluir `.git`, `.env*` reais, tokens, secrets, bancos operacionais, backups, logs, caches,
+  `__pycache__`, ambientes virtuais, arquivos temporários, testes, relatórios locais, `node_modules`
+  e o frontend Vercel;
+- nunca colocar credenciais reais no ZIP ou no `discloud.config`; cadastrar os valores apenas pelo
+  mecanismo protegido da hospedagem e validar somente os nomes esperados;
+- preservar o SQLite por fluxo separado e autenticado: parar a instância anterior, gerar backup
+  consistente, registrar SHA-256, restaurar pelo gerenciador seguro de arquivos da Discloud e
+  conferir novamente integridade, foreign keys, migrations e hash antes de liberar o bot;
+- gerar inventário e SHA-256 do próprio ZIP, executar varredura de secrets e abrir o arquivo para
+  confirmar caminhos, encoding e ausência de arquivos proibidos;
+- antes do upload, passar Ruff, suíte pytest, compile/import smoke, `python main.py --check` e teste
+  local do runtime combinado na porta 8080;
+- depois do upload, validar healthcheck HTTP, conexão do bot, views persistentes, banco gravável,
+  recuperação de startup, outbox, API usada pela Vercel e garantia de instância única;
+- manter pacote e backup anteriores para rollback, registrar a versão implantada e atualizar
+  `PROJECT_HANDOFF.md`, `docs/PHASE_QUEUE.md`, `docs/REQUEST_LEDGER.md` e
+  `docs/IMPLEMENTATION_REPORT.md` com evidências reais.
+
+O item 23 será considerado concluído somente quando o ZIP passar por todas as validações, a
+restauração segura do banco for comprovada e a aplicação estiver operacional na Discloud Platinum.

@@ -137,3 +137,18 @@ para a decisão arquitetural do Programa Web.
   visitante e membro comum não acessam. O arquivo retira acessos operacionais desnecessários.
 - Configuração visual existe no Discord e no Centro de Comando Web. Snapshot e dois backups com
   restore drill permitem rollback. O próximo pedido ativo é a publicação privada GitHub/Vercel.
+
+## Publicação operacional por exceção — executada em 2026-08-22
+
+- O pedido de usar o serviço Railway `beautiful-laughter`, cadastrar as credenciais fornecidas e
+  ignorar o gate somente naquele momento foi executado como exceção pontual, sem valores em arquivos
+  versionados. `SECURITY.md` permanece `FAIL` e a rotação continua obrigatória.
+- O banco v22 foi transferido para o volume `/data` depois de backup consistente e comparação
+  SHA-256 de ida e volta. O runtime combinado Railway está `SUCCESS`, `/health` 200, Gateway
+  conectado, banco vivo íntegro e bot local desligado.
+- O site de acompanhamento foi republicado em `https://web-plum-tau-82.vercel.app/status` e agora
+  informa produção online sob exceção. Login, provider/callback Discord e proteção de rota passaram;
+  OAuth humano com contas reais continua pendente.
+- QA final desta entrega: **225 pytest**, Ruff, compile/check, scanner de segredos, **17 Vitest**,
+  ESLint, TypeScript e build. A fila preserva o bloqueio visual `U+3164`, as ações humanas de
+  segurança e o empacotamento Discloud ainda não decidido/concluído.

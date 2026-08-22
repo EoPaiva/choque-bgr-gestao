@@ -14,8 +14,9 @@ const publicationChecks = [
   { label: "Código privado publicado sem histórico legado", state: "done" },
   { label: "Scanner de segredos e dependências", state: "done" },
   { label: "Runtime Railway unificado para SQLite", state: "done" },
+  { label: "API e worker Railway em produção", state: "done" },
   { label: "Rotação de credenciais e permissões mínimas", state: "blocked" },
-  { label: "API/worker Railway e OAuth de produção", state: "pending" },
+  { label: "Login Discord em validação final", state: "pending" },
 ];
 
 export default function ProjectStatusPage() {
@@ -28,14 +29,14 @@ export default function ProjectStatusPage() {
           <h1>CHOQUE <strong>— BGR</strong></h1>
           <p>Implantação do Sistema Integrado de Gestão</p>
         </div>
-        <div className="status-live-badge"><Radio size={14} /> ATUALIZAÇÃO CONTROLADA</div>
+        <div className="status-live-badge"><Radio size={14} /> PRODUÇÃO ONLINE</div>
       </section>
 
       <section className="status-metrics" aria-label="Resumo da implantação">
         <article><span>FASES CONCLUÍDAS</span><strong>20 / 22</strong><small>Núcleo funcional validado</small></article>
         <article><span>TESTES AUTOMATIZADOS</span><strong>235+</strong><small>Python, UI e E2E</small></article>
         <article><span>MIGRATION ATUAL</span><strong>V22</strong><small>SQLite íntegro e restaurável</small></article>
-        <article className="warning"><span>GATE PÚBLICO</span><strong>RETIDO</strong><small>Proteção preventiva ativa</small></article>
+        <article className="warning"><span>GATE PÚBLICO</span><strong>EXCEÇÃO</strong><small>Produção liberada com risco aceito</small></article>
       </section>
 
       <div className="status-grid">
@@ -61,7 +62,7 @@ export default function ProjectStatusPage() {
           </div>
           <aside className="status-security-note">
             <ShieldAlert size={22} />
-            <div><strong>Regra de segurança</strong><p>O Centro de Comando só será liberado depois da rotação das credenciais e da comprovação das permissões mínimas do bot.</p></div>
+            <div><strong>Exceção operacional ativa</strong><p>O runtime foi liberado por autorização expressa. A rotação das credenciais expostas e a comprovação das permissões mínimas do bot continuam pendências obrigatórias.</p></div>
           </aside>
         </section>
       </div>

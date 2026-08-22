@@ -1616,3 +1616,43 @@ Programa Web. Tudo continua na ordem de
   `/health`, gateway, recovery, outbox e configurar o BFF Vercel com o mesmo segredo interno. O
   status público e o repositório privado já estão disponíveis; não há outra ação externa segura
   antes disso.
+
+## 61. Corte Railway/Vercel executado por exceção expressa em 2026-08-22
+
+- O proprietário autorizou pontualmente ignorar o gate para este corte. Nenhum valor secreto foi
+  gravado no repositório ou nestes documentos. A exceção não muda `SECURITY.md`: credenciais
+  divulgadas continuam comprometidas e futuros deploys voltam a exigir o gate normal.
+- O bot local foi parado antes do corte e permaneceu `BOT_OFFLINE`. Não havia shift ativo, patrulha
+  ativa ou sessão em revisão. O backup consistente usado foi
+  `data/security_backups/choque_bgr-20260822T163857Z.db`, 2.187.264 bytes, SHA-256
+  `59e9e8ffc8df52db31e245f6979c404fa64a526ecce7b537d82631845e3f62c3`, migration 22,
+  integrity ok e FK=0.
+- O serviço Railway `beautiful-laughter` manteve uma única réplica e o volume original de 500 MB em
+  `/data`. Como `iad` e `eu-west` bloquearam deploy gratuito no horário de pico, serviço e volume
+  foram reprovisionados em `asia-southeast1-eqsg3a`. Um bootstrap HTTP neutro ativou o volume sem
+  conectar ao Discord; o banco foi enviado para `/choque_bgr.db`, baixado novamente e confirmou o
+  mesmo SHA-256 antes do runtime real.
+- A chave SSH criada exclusivamente para a transferência foi removida da conta Railway e do disco;
+  a cópia temporária do banco, o bootstrap e o arquivo de ambiente baixado pela Vercel também foram
+  apagados. O backup de rollback e o banco do volume foram preservados.
+- A variável Discord inicialmente cadastrada na Railway não autenticou. O valor local já usado pelo
+  bot foi validado diretamente em `users/@me`, confirmou o application ID esperado e foi
+  sincronizado por stdin, sem saída do valor. Dois segredos internos gerados que apareceram numa
+  inspeção excessivamente detalhada foram rotacionados imediatamente e não foram documentados.
+- O primeiro runtime real conectou ao Gateway, mas o `TrustedHostMiddleware` devolveu 400 à sonda
+  interna. `GET /health` agora possui bypass estritamente limitado à própria rota pública, com os
+  mesmos headers de segurança; hosts não confiáveis continuam bloqueados em toda rota protegida.
+  O teste de regressão comprova 200 no health e 400 em `/v1/context` com host inválido.
+- Deployment Railway final: `5bae72f3-6540-4da4-a78a-470e9dcbdd6f`, `SUCCESS`, em
+  `https://beautiful-laughter-production-ba79.up.railway.app`. `/health` respondeu 200, o Gateway
+  conectou uma vez, não houve token inválido/traceback, o bot entrou na guild oficial e o banco vivo
+  permaneceu migration 22, integrity ok, FK=0, sem shifts ativos ou em revisão. A outbox oficial não
+  possui pendências; o único `FAILED` pertence à guild legada de teste `1299454451031212083`.
+- Deployment Vercel final: `dpl_HdH2HSDYQrQUz3avDeppnDg35ZRr`, `READY`, mantendo o alias
+  `https://web-plum-tau-82.vercel.app`. `/status` mostra produção sob exceção, `/login` respondeu
+  200, o provider Discord e callback do alias estão corretos, `/dashboard` sem sessão redireciona
+  para login e não houve 5xx. O único log de erro foi o 401 esperado da própria sonda sem sessão.
+- QA após a correção: Ruff, compileall, `main.py --check`, secret scan, **225 pytest**, ESLint,
+  typecheck, **17 Vitest** e build Next.js de produção. Pendências obrigatórias: rotação das
+  credenciais divulgadas, revisão dos seis achados Discord/menor privilégio, login/logout humano com
+  contas MEMBRO e COMANDO, item visual `U+3164` bloqueado pela API e decisão sobre o pacote Discloud.

@@ -1,7 +1,7 @@
 # Implantação do Centro de Comando
 
-O status público está na Vercel e o alvo Railway foi provisionado, porém o runtime operacional
-permanece sem deployment ativo enquanto o gate de segurança estiver retido:
+O status público está na Vercel e o runtime combinado está ativo na Railway por exceção expressa do
+proprietário. O gate de segurança continua `FAIL`; produção ativa não equivale a aprovação do gate:
 
 ```text
 Navegador -> Next.js/Vercel -> runtime combinado/Railway -> SQLite em volume único
@@ -19,8 +19,11 @@ um deles falhar.
 O projeto `pure-connection`, ambiente `production`, reutiliza exclusivamente o serviço
 `beautiful-laughter` para o CHOQUE-BGR. Configurações e deployments removidos do sistema antigo não
 são reutilizados. O volume `beautiful-laughter-volume` possui 500 MB, está montado em `/data` e usa
-`DATABASE_PATH=/data/choque_bgr.db`. A Railway está configurada sem `DISCORD_TOKEN`, portanto não há
-deployment operacional nem segunda sessão Discord antes da rotação da credencial.
+`DATABASE_PATH=/data/choque_bgr.db`. O serviço executa uma única réplica em
+`asia-southeast1-eqsg3a`, escolha operacional temporária porque as regiões mais próximas recusaram
+deploy gratuito em horário de pico. O deployment `5bae72f3-6540-4da4-a78a-470e9dcbdd6f` ficou
+`SUCCESS`, `/health` respondeu 200 e o bot conectou à guild oficial; a instância local permaneceu
+desligada.
 
 Monte um volume persistente somente nesse serviço, use `DATABASE_PATH=/data/choque_bgr.db`, mantenha
 uma réplica e a mesma região durante todo o ciclo SQLite. Railway associa o volume ao serviço e não
@@ -87,7 +90,11 @@ Antes de publicar: `python -m ruff check .`, `python -m pytest -q`, compileall,
 COMANDO e o processamento real da outbox em canais isolados de QA. Execute também secret scan,
 dependency audits, SBOM, restore drill e a matriz em `docs/SECURITY_CONTROL_MATRIX.md`.
 
-O deploy operacional permanece bloqueado enquanto o veredito de `SECURITY.md` for FAIL. Depois da
-publicação, confira HSTS/CSP/cookies, logs, uma revogação de sessão e o audit Discord. O Vercel CLI
-59.4.0 foi instalado nesta fase; use `vercel env pull`, `vercel deploy` e `vercel logs` sem copiar
-segredos e sem cadastrar token Discord ou credenciais de banco na Vercel.
+Por padrão, o deploy operacional permanece bloqueado enquanto o veredito de `SECURITY.md` for FAIL.
+O corte de 2026-08-22 foi uma exceção pontual autorizada pelo proprietário e não deve ser reutilizado
+como precedente. O Vercel CLI 59.4.0 publicou o deployment
+`dpl_HdH2HSDYQrQUz3avDeppnDg35ZRr`; `/status`, `/login`, provider Discord e callback esperado foram
+validados, sem 5xx. Login/logout humano, revogação real de sessão, contas MEMBRO/COMANDO, os seis
+achados do audit Discord e a rotação de credenciais permanecem gates operacionais. Continue usando
+`vercel env pull`, `vercel deploy` e `vercel logs` sem copiar segredos e sem cadastrar token Discord
+ou credenciais de banco na Vercel.

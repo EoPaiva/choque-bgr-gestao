@@ -4,14 +4,19 @@
 
 ## Resultado da revisão
 
-**FAIL — ainda não autorizado para produção pública.** O código local possui defesa em profundidade,
-mas o gate não pode ser aprovado enquanto permanecerem pendentes a rotação do token Discord exposto
-na conversa, HTTPS/domínios reais, configuração dos serviços externos, MFA/branch protection,
+**FAIL — produção ativa somente por exceção expressa do proprietário.** O código possui defesa em
+profundidade e HTTPS/serviços externos já estão operacionais, mas o gate não foi aprovado enquanto
+permanecerem pendentes a rotação das credenciais expostas na conversa, MFA/branch protection,
 monitoramento externo, DAST controlado e a validação final do menor privilégio no servidor.
 
 Esse resultado não significa que a implementação local falhou. Significa que um sistema não deve ser
 declarado pronto antes de comprovar também a camada operacional. A classificação individual está em
 `docs/SECURITY_CONTROL_MATRIX.md`.
+
+Em 2026-08-22, o proprietário autorizou de forma explícita e pontual ignorar o gate para o corte de
+produção. A autorização não altera este veredito, não vale para futuros deploys e não transforma as
+credenciais divulgadas em seguras. O runtime Railway e o frontend Vercel foram publicados sob risco
+aceito, com backup e rollback preservados, sem registrar valores neste documento.
 
 ## Arquitetura de segurança
 
@@ -47,7 +52,9 @@ toda requisição; perfis privilegiados com patente divergente são bloqueados.
 Segredos existem somente em gerenciadores de ambiente, com valores distintos por serviço/ambiente.
 `.env`, bancos, logs, backups e artefatos com dados são ignorados. Nunca use prefixos públicos no
 frontend para segredos. O token Discord publicado anteriormente deve ser considerado comprometido e
-regenerado no Developer Portal antes de qualquer deploy.
+regenerado no Developer Portal. O deploy excepcional de 2026-08-22 não remove essa obrigação;
+depois da rotação, Railway e qualquer ambiente local autorizado devem ser atualizados de forma
+coordenada, mantendo uma única sessão do bot.
 
 ## Relato de vulnerabilidade
 
@@ -64,4 +71,3 @@ PII ou respostas de candidatura. O responsável classifica severidade e inicia o
 - `docs/BACKUP_RESTORE_RUNBOOK.md`
 - `docs/SECURITY_TEST_PLAN.md`
 - `docs/adr/010-security-trust-boundaries.md`
-

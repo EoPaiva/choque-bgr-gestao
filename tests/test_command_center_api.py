@@ -484,6 +484,19 @@ def test_api_security_headers_origin_and_body_limits(api_client) -> None:
     assert oversized.status_code == 413
 
 
+def test_healthcheck_bypasses_only_the_platform_host_probe(api_client) -> None:
+    client, _, _ = api_client
+    untrusted_host = {"Host": "railway-healthcheck.internal"}
+
+    health = client.get("/health", headers=untrusted_host)
+    assert health.status_code == 200
+    assert health.json() == {"status": "ok"}
+    assert health.headers["x-content-type-options"] == "nosniff"
+
+    protected = client.get("/v1/context", headers=untrusted_host)
+    assert protected.status_code == 400
+
+
 def test_production_security_configuration_fails_closed(monkeypatch) -> None:
     monkeypatch.setenv("APP_ENV", "production")
     monkeypatch.setenv("COMMAND_CENTER_INTERNAL_SECRET", "short")
