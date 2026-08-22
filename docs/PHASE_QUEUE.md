@@ -199,6 +199,12 @@ Regras obrigatórias:
    JavaScript/TypeScript. A proteção da branch `main` foi tentada, mas a API recusou com HTTP 403:
    repositórios privados exigem upgrade para GitHub Pro; o repositório não foi tornado público.
 
+   O snapshot integral do corte foi publicado no commit privado `5f1b8340410807c575780f17c1d25b9b60441eb5`.
+   O Security gate `32587617947` passou todas as etapas e o CodeQL `32587617965` passou preservando
+   SARIF. A observação posterior confirmou uma única instância Railway, volume `READY`, health ok,
+   um único marcador de conexão Discord, zero marcadores fatais, bot local offline, Vercel 200 e
+   redirecionamento 307 da rota protegida para login.
+
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
 usuário autorizar um separador visual diferente. No **item 22**, GitHub, Vercel e Railway estão

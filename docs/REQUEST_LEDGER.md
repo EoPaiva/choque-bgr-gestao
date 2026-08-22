@@ -152,3 +152,6 @@ para a decisão arquitetural do Programa Web.
 - QA final desta entrega: **225 pytest**, Ruff, compile/check, scanner de segredos, **17 Vitest**,
   ESLint, TypeScript e build. A fila preserva o bloqueio visual `U+3164`, as ações humanas de
   segurança e o empacotamento Discloud ainda não decidido/concluído.
+- O snapshot final foi enviado ao repositório privado no commit `5f1b8340410807c575780f17c1d25b9b60441eb5`.
+  Security gate `32587617947` e CodeQL `32587617965` passaram. A observação pós-corte confirmou uma
+  única instância remota, nenhum erro fatal, health Railway ok, Vercel 200 e bot local offline.

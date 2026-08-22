@@ -681,3 +681,8 @@ Fora do escopo atual: eventos, API e integração MTA.
 - Gates finais: Ruff, compileall, check v22, secret scan, **225 pytest**, ESLint, typecheck,
   **17 Vitest** e build Next.js. O audit Discord de startup ainda reporta seis achados; credenciais
   divulgadas e permissões excessivas continuam risco aceito, não correção concluída.
+- O snapshot completo foi publicado no repositório privado no commit
+  `5f1b8340410807c575780f17c1d25b9b60441eb5`. O Security gate `32587617947` passou todas as etapas;
+  o CodeQL `32587617965` passou e preservou SARIF, embora o plano privado não habilite a interface de
+  Code Scanning. A observação final confirmou uma instância Railway `RUNNING`, volume `READY`, health
+  ok, um único marcador de conexão Discord, zero marcadores fatais, bot local offline e Vercel 200.

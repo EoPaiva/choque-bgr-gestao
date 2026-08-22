@@ -1656,3 +1656,23 @@ Programa Web. Tudo continua na ordem de
   typecheck, **17 Vitest** e build Next.js de produção. Pendências obrigatórias: rotação das
   credenciais divulgadas, revisão dos seis achados Discord/menor privilégio, login/logout humano com
   contas MEMBRO e COMANDO, item visual `U+3164` bloqueado pela API e decisão sobre o pacote Discloud.
+
+## 62. Publicação privada e observação pós-corte concluídas em 2026-08-22
+
+- O snapshot limpo do corte foi publicado no repositório privado
+  `https://github.com/EoPaiva/choque-bgr-gestao`, commit
+  `5f1b8340410807c575780f17c1d25b9b60441eb5`. O índice Git alternativo foi removido depois do push;
+  a árvore local suja permaneceu preservada, sem reset, checkout destrutivo ou novo clone.
+- O workflow **Security gate** `32587617947` passou integralmente em 1m56s: scanner de segredos,
+  auditorias de dependências, Ruff, 225 testes, compileall, migration/check v22, ESLint, TypeScript,
+  17 testes web, build Next.js e geração/upload do SBOM.
+- O workflow **CodeQL** `32587617965` passou em 4m12s e preservou o SARIF. O GitHub reiterou que o
+  painel de Code Scanning não está habilitado no plano atual do repositório privado; isso é uma
+  limitação de publicação do resultado, não uma falha da análise executada.
+- Na observação final, Railway manteve o deployment final em `SUCCESS`, uma única instância
+  `RUNNING`, volume de 500 MB `READY` em `/data` e `/health` com `status=ok`. Em 129 registros do
+  runtime houve um único marcador de conexão ao Gateway e nenhum marcador de token inválido,
+  traceback ou erro fatal. O bot local continuou `BOT_OFFLINE`.
+- O alias Vercel respondeu 200 em `/status` e `/login`, exibiu `PRODUÇÃO ONLINE` e `EXCEÇÃO`, publicou
+  o provider Discord e redirecionou `/dashboard` sem sessão com HTTP 307 para `/login`. O login
+  interativo com contas reais permanece uma validação humana, assim como rotação e menor privilégio.
