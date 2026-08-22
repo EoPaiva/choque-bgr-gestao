@@ -1586,6 +1586,10 @@ Programa Web. Tudo continua na ordem de
   `pytest-asyncio==1.4.0` manteve 223 testes verdes. O Security gate remoto passou; CodeQL executa
   `security-extended` com upload desativado somente para o painel indisponível e preserva os SARIF
   como artefatos usando `actions/upload-artifact@v6`.
+- A execução CodeQL final passou; a inspeção baixada registrou `python.sarif=0` e
+  `javascript.sarif=0`. A tentativa de proteger `main` com checks `validate`/`analyze` recebeu HTTP
+  403 porque branch protection em repositório privado exige GitHub Pro; o repositório permaneceu
+  privado e essa limitação externa ficou registrada.
 - A topologia Railway foi corrigida: SQLite não usa dois serviços. `deploy/railway.combined.toml` e
   `scripts/run_combined.py` executam migrations e supervisionam bot + FastAPI em um único serviço,
   um volume e uma réplica. Os dois TOMLs antigos ficam somente para o corte PostgreSQL futuro.

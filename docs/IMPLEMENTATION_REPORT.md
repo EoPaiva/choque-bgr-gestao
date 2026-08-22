@@ -640,6 +640,9 @@ Fora do escopo atual: eventos, API e integração MTA.
   `pytest-asyncio` para 1.4.0; a suíte completa continuou com 223 testes aprovados. O Security gate
   remoto ficou verde. CodeQL mantém a análise `security-extended` e arquiva SARIF no workflow,
   pois o plano atual não habilita upload de Code Scanning para este repositório privado.
+- O workflow CodeQL final passou; os artefatos foram baixados e inspecionados com zero resultados em
+  `python.sarif` e zero em `javascript.sarif`. A API recusou branch protection com HTTP 403 por
+  exigir GitHub Pro no repositório privado; nenhuma redução de privacidade foi feita como contorno.
 - Deploy Vercel aguarda somente a autorização OAuth do CLI. O rollout completo de OAuth/API/worker
   permanece bloqueado por rotação do token, redução das permissões do cargo do bot e reautenticação
   Railway; publicar antes disso contrariaria o gate `FAIL` documentado em `SECURITY.md`.

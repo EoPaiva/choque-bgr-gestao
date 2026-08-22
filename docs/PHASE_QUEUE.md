@@ -186,6 +186,9 @@ Regras obrigatórias:
    `pytest-asyncio==1.4.0`; o GitHub marcou o alerta como `fixed`. O Security gate da `main` ficou
    verde. Como o plano privado atual não aceita upload ao painel Code Scanning, o CodeQL continua
    executando a análise completa e preserva os relatórios SARIF como artefatos do workflow.
+   A execução final passou e a inspeção dos artefatos encontrou zero resultados em Python e zero em
+   JavaScript/TypeScript. A proteção da branch `main` foi tentada, mas a API recusou com HTTP 403:
+   repositórios privados exigem upgrade para GitHub Pro; o repositório não foi tornado público.
 
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
