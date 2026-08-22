@@ -28,11 +28,12 @@ jobs:
           # SARIF to the code-scanning dashboard. The analysis still runs in full
           # and its report is retained below as a workflow artifact.
           upload: false
-          output: ../results
+          upload-database: false
+          output: results
       - name: Preserve CodeQL SARIF
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: codeql-sarif
-          path: ../results/*.sarif
+          path: results/*.sarif
           if-no-files-found: error
