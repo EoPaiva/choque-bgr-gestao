@@ -622,3 +622,20 @@ Fora do escopo atual: eventos, API e integração MTA.
   perfis, uma sala histórica, 8/8 controles, 11/11 cargos de Comando e zero vazamentos observados.
 - QA final: **219 pytest**, Ruff, compileall, `main.py --check` (v22, 17 cogs, 46 handlers, 21 views),
   **16 Vitest**, ESLint, build, typecheck e **6 E2E**. Bot online em uma única instância.
+
+## Publicação privada e preparação de deploy (2026-08-22)
+
+- Repositório privado criado em `https://github.com/EoPaiva/choque-bgr-gestao` e povoado por
+  commit-raiz limpo. O histórico antigo, token, `.env`, bancos, backups, logs e dados pessoais não
+  foram enviados. Alertas de vulnerabilidade e correções automáticas estão ativos; secret scanning
+  privado não está disponível no plano atual.
+- Railway não recebe dois serviços sobre SQLite. O novo runtime combinado executa check/migrations,
+  inicia bot e FastAPI no mesmo serviço/volume, supervisiona falhas e encerra os dois processos de
+  forma coordenada. PostgreSQL/Supabase continua sendo um corte futuro único, não dual-write.
+- O frontend ganhou `/status`, uma superfície pública sem integração administrativa, revisada em
+  1440/390 px. Ela informa 20/22 fases e mantém o gate público como RETIDO.
+- Regressão final local: **223 pytest**, Ruff, compileall, check v22, secret scan; **17 Vitest**,
+  typecheck com `next typegen`, ESLint, build, npm audit e **6 E2E** aprovados.
+- Deploy Vercel aguarda somente a autorização OAuth do CLI. O rollout completo de OAuth/API/worker
+  permanece bloqueado por rotação do token, redução das permissões do cargo do bot e reautenticação
+  Railway; publicar antes disso contrariaria o gate `FAIL` documentado em `SECURITY.md`.

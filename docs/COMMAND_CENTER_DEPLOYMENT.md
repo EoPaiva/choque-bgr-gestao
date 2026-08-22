@@ -1,28 +1,31 @@
 # Implantação do Centro de Comando
 
-O código está preparado para três superfícies separadas, mas nenhuma produção foi provisionada por
+O código está preparado para duas superfícies de deploy, mas nenhuma produção foi provisionada por
 este repositório:
 
 ```text
-Navegador -> Next.js/Vercel -> FastAPI/Railway -> fonte de verdade
-                                                -> outbox -> bot/Railway -> Discord
+Navegador -> Next.js/Vercel -> runtime combinado/Railway -> SQLite em volume único
+                              (FastAPI + bot)             -> outbox -> Discord
 ```
 
-## Serviços Railway
+## Serviço Railway único
 
-Crie dois serviços apontando para o mesmo commit e selecione os arquivos de configuração:
+Enquanto SQLite for a fonte de verdade, crie **um único serviço** apontando para o commit e use
+`deploy/railway.combined.toml`. `scripts/run_combined.py` executa o check/migrations antes de iniciar
+FastAPI e bot, supervisiona os dois processos e encerra ambos se um deles falhar.
 
-- bot: `deploy/railway.bot.toml`;
-- API: `deploy/railway.api.toml`.
+Monte um volume persistente somente nesse serviço, use `DATABASE_PATH=/data/choque_bgr.db`, mantenha
+uma réplica e a mesma região durante todo o ciclo SQLite. Railway associa o volume ao serviço e não
+permite réplicas com volume; por isso dois serviços não formam uma topologia SQLite compartilhada
+válida. Os arquivos `railway.bot.toml` e `railway.api.toml` ficam apenas como referência para o corte
+futuro PostgreSQL, quando processos separados poderão compartilhar a mesma fonte de verdade.
 
-O bot exige `DISCORD_TOKEN`, `DATABASE_PATH`, `DEFAULT_GUILD_ID` e `LOG_LEVEL`. A API exige
-`APP_ENV=production`, `DATABASE_PATH`, `COMMAND_CENTER_INTERNAL_SECRET`,
+O runtime exige `DISCORD_TOKEN`, `DATABASE_PATH`, `DEFAULT_GUILD_ID`, `LOG_LEVEL`,
+`APP_ENV=production`, `COMMAND_CENTER_INTERNAL_SECRET`,
 `WEB_AUDIT_HASH_SALT`, `WEB_ALLOWED_ORIGINS` HTTPS e `WEB_ALLOWED_HOSTS` explícitos.
 `WEB_ADMIN_DISCORD_IDS` só pode ser usado durante bootstrap controlado e requer
 `WEB_ADMIN_BOOTSTRAP_ENABLED=true`; remova ambos depois. Defina também um
-`RECRUITMENT_TOKEN_SECRET` aleatório e distinto, com pelo menos 32 caracteres. Enquanto SQLite for utilizado, bot
-e API precisam compartilhar o mesmo volume persistente e permanecer na mesma região. Não escale
-réplicas.
+`RECRUITMENT_TOKEN_SECRET` aleatório e distinto, com pelo menos 32 caracteres. Não escale réplicas.
 
 O worker do bot também é a autoridade única dos jobs do analista de recrutamento. Mantenha
 `RECRUITMENT_AI_PROVIDER=disabled` até contratar/aprovar o tratamento externo. Para ativar, defina
@@ -51,7 +54,8 @@ prova de guild. A API aceita o nonce apenas uma vez e rejeita assinatura expirad
 API daquele ambiente. `COMMAND_CENTER_ALLOW_LEGACY_AUTH` deve permanecer `false`; produção recusa
 o fallback mesmo se alguém tentar ativá-lo.
 
-Não coloque o token Discord na API. O worker é o único serviço que precisa dele.
+O token Discord permanece restrito ao ambiente server-side do runtime Railway; nunca o cadastre na
+Vercel nem o exponha por endpoint/log.
 
 ## Corte futuro para Supabase PostgreSQL
 
@@ -77,5 +81,5 @@ dependency audits, SBOM, restore drill e a matriz em `docs/SECURITY_CONTROL_MATR
 
 O deploy público permanece bloqueado enquanto o veredito de `SECURITY.md` for FAIL. Depois da
 publicação, confira HSTS/CSP/cookies, logs, uma revogação de sessão e o audit Discord. O Vercel CLI
-não é necessário quando o conector Vercel está disponível; para operação manual futura, instale-o
-com `npm i -g vercel` e use `vercel env pull`, `vercel deploy` e `vercel logs` sem copiar segredos.
+59.4.0 foi instalado nesta fase; use `vercel env pull`, `vercel deploy` e `vercel logs` sem copiar
+segredos e sem cadastrar token Discord ou credenciais de banco na Vercel.

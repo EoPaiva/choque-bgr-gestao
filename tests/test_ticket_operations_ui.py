@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from cogs.ticket_commands import (
     CloseTicketModal,
     TicketConfigurationView,
@@ -7,7 +9,8 @@ from cogs.ticket_commands import (
 )
 
 
-def test_ticket_room_persistent_controls_are_complete_and_stable() -> None:
+@pytest.mark.asyncio
+async def test_ticket_room_persistent_controls_are_complete_and_stable() -> None:
     view = TicketRoomView()
     custom_ids = {item.custom_id for item in view.children}
     assert custom_ids == {
@@ -23,7 +26,8 @@ def test_ticket_room_persistent_controls_are_complete_and_stable() -> None:
     assert len(view.children) == 8
 
 
-def test_ticket_close_requires_reason_and_literal_confirmation() -> None:
+@pytest.mark.asyncio
+async def test_ticket_close_requires_reason_and_literal_confirmation() -> None:
     modal = CloseTicketModal()
     assert {item.label for item in modal.children} == {
         "Motivo do encerramento",
@@ -31,7 +35,8 @@ def test_ticket_close_requires_reason_and_literal_confirmation() -> None:
     }
 
 
-def test_ticket_configuration_uses_category_role_and_channel_selects() -> None:
+@pytest.mark.asyncio
+async def test_ticket_configuration_uses_category_role_and_channel_selects() -> None:
     view = TicketConfigurationView()
     assert len(view.children) == 4
     assert [item.placeholder for item in view.children] == [

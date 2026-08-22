@@ -92,7 +92,7 @@ Regras obrigatórias para o programa web:
 - definir ADRs para API, OAuth, PostgreSQL/Supabase, realtime e deploy antes da implementação;
 - avaliar a topologia solicitada: Vercel para frontend, Supabase para PostgreSQL/auth/realtime e
   Railway para API/worker Python; escolher uma única fonte de verdade e proibir dual-write;
-- instalar o Vercel CLI apenas quando essa fase começar; ele não está instalado no ambiente atual;
+- Vercel CLI 59.4.0 instalado somente quando a fase de publicação começou;
 - não apresentar como existente qualquer camada web ainda ausente do repositório;
 - manter autorização e regras de negócio no backend/core compartilhado;
 - realizar revisão visual por screenshots e testes Desktop/Mobile em cada subfase.
@@ -172,13 +172,18 @@ Regras obrigatórias:
    categorias exclusivas foram criadas com snapshot reversível; a única sala histórica foi preservada
    e validada com 8/8 controles. Uma matriz temporária, removida ao final, comprovou as permissões
    efetivas de solicitante, visitante, membro-base, cargo responsável, Comando e bot.
-22. **Publicação final autorizada.** Depois de todos os itens funcionais e do gate final: criar um
-   repositório GitHub privado sem dados sensíveis, publicar o código e ativar as proteções possíveis;
-   publicar o Centro de Comando na Vercel e devolver o link. API/worker e banco devem usar uma
-   topologia realmente funcional e segura; não publicar um frontend quebrado ou com secrets.
+22. ⚠️ **Publicação final em andamento; bloqueio externo registrado em 2026-08-22.** O repositório
+   privado `EoPaiva/choque-bgr-gestao` recebeu um commit-raiz limpo, sem histórico legado, bancos,
+   `.env`, logs ou secrets. Alertas de vulnerabilidade e correções automáticas foram ativados; o
+   plano atual não oferece secret scanning privado. A página pública `/status` foi implementada e
+   validada em desktop/mobile. O deploy Vercel aguarda autorização OAuth do CLI. O Centro de
+   Comando operacional permanece deliberadamente fechado até rotação do token, remoção de
+   Administrator/permissões excessivas do cargo do bot e reautenticação do Railway. SQLite foi
+   corrigido para um único runtime Railway com um volume, sem réplicas; não publicar dois serviços
+   tentando compartilhar o mesmo arquivo.
 
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
-usuário autorizar um separador visual diferente. O **item atual é o 22**, publicação final privada
-no GitHub e do Centro de Comando na Vercel, condicionada a não expor secrets nem publicar uma
-topologia quebrada.
+usuário autorizar um separador visual diferente. O **item atual é o 22**; a parte GitHub e o código
+do status estão concluídos, mas o deploy externo aguarda a autorização Vercel e o rollout operacional
+continua retido pelo gate de segurança.

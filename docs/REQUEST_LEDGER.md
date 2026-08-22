@@ -84,9 +84,9 @@ para a decisão arquitetural do Programa Web.
 | Security Hardening completo | IMPLEMENTADO localmente; gate público FAIL por pendências externas registradas | `SECURITY.md`, `docs/SECURITY_CONTROL_MATRIX.md`, `source-prompts/10-*` |
 | Separador `U+3164` em nomes de canais | IMPLEMENTADO no código, rollout BLOQUEADO: API remove U+3164 e U+2800; nomes existentes preservados | `docs/CHANNEL_NAMING_STANDARD.md`, `scripts/probe_channel_separators.py` |
 | Comandante automático de patrulha | IMPLEMENTADO e validado na migration v20/Fase 16 | `docs/PATROL_COMMANDER_SPEC.md`, `source-prompts/13-*` |
-| Portaria Digital / cadastro obrigatório | NA FILA, Fase 17 | `docs/REGISTRATION_GATE_SPEC.md`, `source-prompts/14-*` |
-| Ticket em categoria exclusiva, equipe responsável e controles avançados | NA FILA, Fase 18 | `docs/TICKET_OPERATIONS_EXPANSION_SPEC.md` |
-| Repositório GitHub privado e publicação web Vercel | NA FILA como publicação final autorizada | `docs/PHASE_QUEUE.md`, `docs/COMMAND_CENTER_DEPLOYMENT.md` |
+| Portaria Digital / cadastro obrigatório | IMPLEMENTADO e validado na migration v21/Fase 17 | `docs/REGISTRATION_GATE_SPEC.md`, `source-prompts/14-*` |
+| Ticket em categoria exclusiva, equipe responsável e controles avançados | IMPLEMENTADO e validado na migration v22/Fase 18 | `docs/TICKET_OPERATIONS_EXPANSION_SPEC.md` |
+| Repositório GitHub privado e publicação web Vercel | GitHub privado publicado; página `/status` pronta; deploy Vercel aguarda OAuth e rollout operacional aguarda gate externo | `docs/PHASE_QUEUE.md`, `docs/COMMAND_CENTER_DEPLOYMENT.md` |
 | Ticket “Outro assunto” | IMPLEMENTADO e validado ao vivo | `PROJECT_HANDOFF.md`, `docs/IMPLEMENTATION_REPORT.md` |
 | Hierarquia com 21 patentes, sem Alto Comando/Xenon | IMPLEMENTADO e validado ao vivo | `PROJECT_HANDOFF.md`, `scripts/sync_rank_roles.py` |
 | Contagem real por cargo na hierarquia | IMPLEMENTADO e validado ao vivo | `cogs/hierarchy_system.py`, `scripts/validate_live_rank_sync.py` |

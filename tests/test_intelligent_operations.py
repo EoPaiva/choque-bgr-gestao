@@ -596,7 +596,8 @@ async def test_phase_fifteen_public_views_are_persistent_and_stable():
         assert all(value.startswith("choque:operations:") for value in custom_ids)
 
 
-def test_commander_management_is_available_only_to_command_profile():
+@pytest.mark.asyncio
+async def test_commander_management_is_available_only_to_command_profile():
     assert "patrol.commander.override" in PROFILE_PERMISSIONS["COMANDO"]
     assert "patrol.commander.override" not in PROFILE_PERMISSIONS["MEMBRO"]
     view = PatrolManagementView()
