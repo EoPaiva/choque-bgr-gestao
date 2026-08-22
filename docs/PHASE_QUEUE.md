@@ -182,6 +182,11 @@ Regras obrigatórias:
    corrigido para um único runtime Railway com um volume, sem réplicas; não publicar dois serviços
    tentando compartilhar o mesmo arquivo.
 
+   O único alerta Dependabot encontrado (`pytest < 9.0.3`) foi corrigido com `pytest==9.0.3` e
+   `pytest-asyncio==1.4.0`; o GitHub marcou o alerta como `fixed`. O Security gate da `main` ficou
+   verde. Como o plano privado atual não aceita upload ao painel Code Scanning, o CodeQL continua
+   executando a análise completa e preserva os relatórios SARIF como artefatos do workflow.
+
 O formatador e os testes do item 18 usam `U+3164`, mas a API removeu primário, fallback e sequências
 invisíveis em prova real. O item 18 permanece bloqueado até o Discord aceitar o codepoint ou o
 usuário autorizar um separador visual diferente. O **item atual é o 22**; a parte GitHub e o código

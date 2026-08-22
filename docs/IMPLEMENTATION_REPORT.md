@@ -636,6 +636,10 @@ Fora do escopo atual: eventos, API e integração MTA.
   1440/390 px. Ela informa 20/22 fases e mantém o gate público como RETIDO.
 - Regressão final local: **223 pytest**, Ruff, compileall, check v22, secret scan; **17 Vitest**,
   typecheck com `next typegen`, ESLint, build, npm audit e **6 E2E** aprovados.
+- O alerta Dependabot `GHSA-6w46-j5rx-g56g` foi encerrado após atualizar `pytest` para 9.0.3 e
+  `pytest-asyncio` para 1.4.0; a suíte completa continuou com 223 testes aprovados. O Security gate
+  remoto ficou verde. CodeQL mantém a análise `security-extended` e arquiva SARIF no workflow,
+  pois o plano atual não habilita upload de Code Scanning para este repositório privado.
 - Deploy Vercel aguarda somente a autorização OAuth do CLI. O rollout completo de OAuth/API/worker
   permanece bloqueado por rotação do token, redução das permissões do cargo do bot e reautenticação
   Railway; publicar antes disso contrariaria o gate `FAIL` documentado em `SECURITY.md`.
